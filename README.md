@@ -1,10 +1,10 @@
-# 🧠 MindGate MCP (`v1.6.1`) — بوابة العقل
+# 🧠 MindGate MCP (`v1.7.0`) — بوابة العقل
 
 [![npm version](https://img.shields.io/npm/v/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![npm downloads](https://img.shields.io/npm/dm/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Security: Node2Shell Hardened](https://img.shields.io/badge/Security-Node2Shell%20Hardened-06b6d4.svg)](./SECURITY.md)
-[![Version: 1.6.1](https://img.shields.io/badge/MCP-v1.6.1-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
+[![Version: 1.7.0](https://img.shields.io/badge/MCP-v1.7.0-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
 
 **Stop re-explaining your codebase every morning.**  
 A **100% local-first persistent memory MCP server** for **Cursor**, **Claude Desktop**, **Antigravity**, **Windsurf**, and **Codex** — backed by SQLite + FTS5, automatic secret redaction, and auto-compiled `AGENTS.md` / `.cursorrules` / `CLAUDE.md` rules.
@@ -40,8 +40,14 @@ npx -y mindgate-mcp init
 ### 3. Optional: Enable Arabic ↔ English Cross-Lingual Semantic Search
 
 ```bash
-# Download the optional multilingual ONNX profile (~118 MB) locally
+# Download the default ONNX semantic model (~23 MB) on demand (slim npx install!)
+npx -y mindgate-mcp download-model
+
+# Or download the multilingual ONNX profile (~118 MB) for Arabic <-> English search
 npx -y mindgate-mcp download-model --multilingual
+
+# Inspect runtime security, DB health, models, assumptions & hooks
+npx -y mindgate-mcp doctor
 
 # Re-embed existing active memories under the active profile
 npx -y mindgate-mcp reindex
@@ -96,8 +102,9 @@ npm run init-config
 * **🔒 Secret Redaction on Write:** Well-known token patterns (OpenAI, GitHub, AWS, Slack, Google, JWT, PEM private keys) are masked with `[REDACTED:<kind>]` before touching disk. Disable with `MINDGATE_REDACT_SECRETS=false` (not recommended).
 * **🔄 Decision Lifecycle & Compaction:** Supersede outdated choices (`supersedes`), deprecate stale notes (`deprecate_memory`), update in-place (`update_memory`), and compact long session histories (`compact_memories`) to save tokens.
 * **📒 Assumptions Ledger (`v1.6.0`+):** Dated, owned assumption records (`record_assumption`) with a `review_date` and an `owner`. An assumption whose review date has passed is excluded from `recall_context` and listed only under `assumptions_needing_review` until the operator confirms (`confirm_assumption`) or replaces it — so a stale assumption can never be silently reused. `review_assumptions` lists what is overdue and what is due within 7 days. Valid (in-window) assumptions are included in auto-compiled `AGENTS.md` rules.
-* **🔍 Hybrid Semantic & Arabic ↔ English Search (`v1.4.0`–`v1.6.1`):** Combines BM25 with offline ONNX embeddings (`all-MiniLM-L6-v2`, ~23 MB, 384-dim) and an optional `multilingual` profile (`mindgate-mcp download-model --multilingual`) with Arabic normalization for cross-lingual Arabic ↔ English retrieval on CPU. Uses profile-isolated vector storage, a minimum cosine similarity threshold (preserving clean `search.fallback` semantics), and strips raw embedding BLOBs from serialized responses.
-* **🖥️ Built-in Local Web Dashboard:** Zero-dependency UI (`mindgate-mcp ui`) bound strictly to `127.0.0.1:4242` with Dark/Light themes, Arabic RTL & English LTR switch, live search, and JSON export.
+* **🔍 Hybrid Semantic & Arabic ↔ English Search (`v1.4.0`–`v1.7.0`):** Combines BM25 with on-demand offline ONNX embeddings (`default` `all-MiniLM-L6-v2` ~23 MB via `mindgate-mcp download-model`, or `multilingual` ~118 MB via `--multilingual`) inside a slim ~75 KB npm/npx package. Uses profile-isolated vector storage, a minimum cosine similarity threshold (preserving clean `search.fallback` semantics), and strips raw embedding BLOBs from serialized responses.
+* **🩺 System Diagnostics (`v1.7.0`):** Run `mindgate-mcp doctor` (or `--json`) for a non-mutating check of Node2Shell patch status, DB size/WAL/permissions, ONNX runtime & model readiness, reindex counts, overdue assumptions, and git hook installation.
+* **🖥️ Built-in Local Web Dashboard:** Zero-dependency UI (`mindgate-mcp ui`) bound strictly to `127.0.0.1:4242` with Dark/Light themes, Arabic RTL & English LTR switch, live search, in-place memory editing, **Confirm (+30d)** / **Replace** assumption resolution, interactive **Graph** view of superseding chains, and JSON export.
 * **🪝 Git Post-Commit Hook:** Automatically logs commit messages and active files via `mindgate-mcp git-hook install` without blocking your workflow.
 * **🛡️ Node2Shell (CVE-2026-111497) Hardened:** stdio-only transport (zero HTTP attack surface on MCP), runtime version check, and a best-effort in-process lock of `node:zlib` Brotli decompression loaded first. See [SECURITY.md](./SECURITY.md).
 
@@ -113,7 +120,8 @@ mindgate-mcp ui --port 5050  # Custom port
 npm run ui                   # From cloned source
 ```
 
-* **Visual Memory Manager:** Real-time FTS5 BM25 + ONNX hybrid search, status badges (`active`, `superseded`, `deprecated`), assumption review indicators, and workspace & category filters.
+* **Visual Memory & Assumptions Manager:** Real-time FTS5 BM25 + ONNX hybrid search, status badges (`active`, `superseded`, `deprecated`), inline editing, **Confirm (+30d)** / **Replace** assumption actions, and workspace & category filters.
+* **Interactive Graph Tab (`v1.7.0`):** Visualize `supersedes` / `superseded_by` decision chains, overdue assumption alerts, and click nodes to inspect relationships.
 * **Bi-Directional UI:** One-click switch between English (LTR) and Arabic (RTL), plus Dark & Light themes.
 * **Auto-Open from MCP Clients:** Append `--open-dashboard` (and optionally `--port 5050`) to your client's `args`. Occupied ports never trigger duplicate browser launches.
 
@@ -251,11 +259,11 @@ If `npm ci` fails with `EPERM ... better-sqlite3\prebuilds\win32-x64.node`, a ru
 
 ```bash
 npm run typecheck   # TypeScript --noEmit
-npm test            # 73 tests (real SQLite + FTS5 + ONNX embeddings + assumptions)
+npm test            # 94 tests (SQLite + FTS5 + ONNX + assumptions + dashboard + E2E MCP + doctor)
 npm run build       # clean & emit dist/
 ```
 
-All 73 tests pass on Linux (72 pass + 1 POSIX `chmod` skip on Windows).
+All 94 tests pass on Linux (93 pass + 1 POSIX `chmod` skip on Windows).
 
 ---
 

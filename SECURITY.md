@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.6.x   | :white_check_mark: |
+| 1.7.x   | :white_check_mark: |
+| 1.6.x   | :white_check_mark: (upgrade to 1.7.x for slim \`npx\` packaging & \`mindgate-mcp doctor\`) |
 | 1.5.x   | :warning: Upgrade to 1.6.x (fixes `embedding` BLOB leakage & semantic fallback threshold) |
 | ≤ 1.4.x | :x: (upgrade to 1.6.x) |
 

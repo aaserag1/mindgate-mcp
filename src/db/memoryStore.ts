@@ -642,6 +642,8 @@ export class MindGateStore {
     status?: MemoryStatus;
     supersedes?: number[];
     superseded_by?: number | null;
+    owner?: string;
+    reviewDate?: string | null;
   }): { record: MemoryRecord; redactions: number } | null {
     const existing = this.getMemoryById(params.id);
 
@@ -653,12 +655,14 @@ export class MindGateStore {
     const provided: string[] = [];
     if (params.title !== undefined) provided.push(params.title);
     if (params.content !== undefined) provided.push(params.content);
+    if (params.owner !== undefined) provided.push(params.owner);
     if (params.tags !== undefined) provided.push(...params.tags);
     const { values: redacted, redactions } = this.redactFields(provided);
 
     let cursor = 0;
     const updatedTitle = params.title !== undefined ? redacted[cursor++] : existing.title;
     const updatedContent = params.content !== undefined ? redacted[cursor++] : existing.content;
+    const updatedOwner = params.owner !== undefined ? redacted[cursor++] : existing.owner;
     const updatedTags =
       params.tags !== undefined
         ? redacted.slice(cursor).join(", ")
@@ -676,6 +680,10 @@ export class MindGateStore {
       params.superseded_by !== undefined
         ? params.superseded_by
         : existing.superseded_by;
+    const updatedReviewDate =
+      params.reviewDate !== undefined
+        ? params.reviewDate
+        : existing.review_date;
 
     this.db
       .prepare(
@@ -690,6 +698,8 @@ export class MindGateStore {
           status = ?,
           supersedes = ?,
           superseded_by = ?,
+          owner = ?,
+          review_date = ?,
           updated_at = datetime('now')
       WHERE id = ?
     `
@@ -704,6 +714,8 @@ export class MindGateStore {
         updatedStatus,
         updatedSupersedes,
         updatedSupersededBy,
+        updatedOwner,
+        updatedReviewDate,
         params.id
       );
 
@@ -1300,5 +1312,135 @@ export class MindGateStore {
       sessions,
       preferences,
     };
+  }
+
+  /**
+   * Return aggregate storage, semantic indexing, and assumptions health counters
+   * used by `mindgate-mcp doctor`.
+   */
+  public getDiagnosticsSummary(): {
+    memories: {
+      total: number;
+      active: number;
+      superseded: number;
+      deprecated: number;
+      assumptions: number;
+      overdue_assumptions: number;
+      due_soon_assumptions: number;
+    };
+    embeddings: {
+      total_indexed: number;
+      default_indexed: number;
+      multilingual_indexed: number;
+      legacy_untagged: number;
+    };
+    sessions: number;
+    preferences: number;
+    workspaces: Array<{ workspace: string; memory_count: number; last_updated: string }>;
+  } {
+    const today = todayIso();
+    const memRow = this.db
+      .prepare(
+        `
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
+        SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded,
+        SUM(CASE WHEN status = 'deprecated' THEN 1 ELSE 0 END) AS deprecated,
+        SUM(CASE WHEN category = 'assumption' THEN 1 ELSE 0 END) AS assumptions,
+        SUM(CASE WHEN ${overdueAssumptionSql()} THEN 1 ELSE 0 END) AS overdue_assumptions,
+        SUM(CASE WHEN category = 'assumption' AND status = 'active' AND review_date IS NOT NULL
+                  AND review_date > ? AND review_date <= date(?, '+${ASSUMPTION_DUE_SOON_DAYS} days')
+                 THEN 1 ELSE 0 END) AS due_soon_assumptions,
+        SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END) AS total_indexed,
+        SUM(CASE WHEN embedding IS NOT NULL AND embedding_profile = 'default' THEN 1 ELSE 0 END) AS default_indexed,
+        SUM(CASE WHEN embedding IS NOT NULL AND embedding_profile = 'multilingual' THEN 1 ELSE 0 END) AS multilingual_indexed,
+        SUM(CASE WHEN embedding IS NOT NULL AND embedding_profile IS NULL THEN 1 ELSE 0 END) AS legacy_untagged
+      FROM memories
+    `
+      )
+      .get(today, today, today) as Record<string, number | null>;
+
+    const sessionsRow = this.db.prepare("SELECT COUNT(*) AS count FROM sessions").get() as { count: number };
+    const prefsRow = this.db.prepare("SELECT COUNT(*) AS count FROM preferences").get() as { count: number };
+
+    return {
+      memories: {
+        total: Number(memRow.total ?? 0),
+        active: Number(memRow.active ?? 0),
+        superseded: Number(memRow.superseded ?? 0),
+        deprecated: Number(memRow.deprecated ?? 0),
+        assumptions: Number(memRow.assumptions ?? 0),
+        overdue_assumptions: Number(memRow.overdue_assumptions ?? 0),
+        due_soon_assumptions: Number(memRow.due_soon_assumptions ?? 0),
+      },
+      embeddings: {
+        total_indexed: Number(memRow.total_indexed ?? 0),
+        default_indexed: Number(memRow.default_indexed ?? 0),
+        multilingual_indexed: Number(memRow.multilingual_indexed ?? 0),
+        legacy_untagged: Number(memRow.legacy_untagged ?? 0),
+      },
+      sessions: Number(sessionsRow.count ?? 0),
+      preferences: Number(prefsRow.count ?? 0),
+      workspaces: this.listWorkspaces(),
+    };
+  }
+
+  /**
+   * Return memory nodes, directed `supersedes` edges, and overdue assumption IDs
+   * for the visual Decision & Assumption Graph in the dashboard.
+   */
+  public getRelationshipGraph(params: {
+    workspace?: string;
+    limit?: number;
+  } = {}): {
+    nodes: MemoryRecord[];
+    edges: Array<{ from: number; to: number; type: "supersedes" }>;
+    overdue_ids: number[];
+  } {
+    const limit = Math.min(Math.max(params.limit ?? 150, 1), 300);
+    const nodes = params.workspace
+      ? (this.db
+          .prepare(
+            `SELECT ${MEMORY_COLUMNS} FROM memories WHERE workspace = ? ORDER BY id DESC LIMIT ?`
+          )
+          .all(params.workspace, limit) as MemoryRecord[])
+      : (this.db
+          .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories ORDER BY id DESC LIMIT ?`)
+          .all(limit) as MemoryRecord[]);
+
+    const nodeIds = new Set(nodes.map((n) => n.id));
+    const edgeSet = new Set<string>();
+    const edges: Array<{ from: number; to: number; type: "supersedes" }> = [];
+    const today = todayIso();
+    const overdueIds: number[] = [];
+
+    const addEdge = (from: number, to: number) => {
+      if (!nodeIds.has(from) || !nodeIds.has(to) || from === to) return;
+      const key = `${from}->${to}`;
+      if (!edgeSet.has(key)) {
+        edgeSet.add(key);
+        edges.push({ from, to, type: "supersedes" });
+      }
+    };
+
+    for (const node of nodes) {
+      if (isOverdueAssumptionRecord(node, today)) {
+        overdueIds.push(node.id);
+      }
+      if (node.supersedes) {
+        for (const rawId of node.supersedes.split(",")) {
+          const oldId = Number(rawId.trim());
+          if (Number.isInteger(oldId) && oldId > 0) {
+            addEdge(node.id, oldId);
+          }
+        }
+      }
+      if (node.superseded_by !== null && node.superseded_by > 0) {
+        addEdge(node.superseded_by, node.id);
+      }
+    }
+
+    return { nodes, edges, overdue_ids: overdueIds };
   }
 }

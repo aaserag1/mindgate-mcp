@@ -1,9 +1,9 @@
 /**
- * MindGate Local Web Dashboard Server (v1.6.1)
+ * MindGate Local Web Dashboard Server (v1.7.0)
  *
  * Provides a lightweight, zero-dependency, local-only HTTP dashboard for
- * visually inspecting, searching, editing, deprecating, and compacting
- * project memories, assumptions, and developer preferences.
+ * visually inspecting, searching, editing, deprecating, resolving assumptions,
+ * exploring decision/assumption graphs, and compacting project memories.
  *
  * Security: Strictly binds to 127.0.0.1 (loopback interface only). Never
  * listens on external network interfaces.
@@ -13,7 +13,17 @@ import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { MindGateStore, MemoryCategory, MemoryStatus } from "../db/memoryStore.js";
 import { embedder, LocalEmbedder, scheduleMemoryEmbedding } from "../embeddings/embedder.js";
-import { optionalReviewDate, ToolInputError } from "../validation.js";
+import {
+  LIMITS,
+  optionalCategory,
+  optionalLimit,
+  optionalMemoryStatus,
+  optionalReviewDate,
+  optionalString,
+  optionalStringArray,
+  requiredConfirmAction,
+  ToolInputError,
+} from "../validation.js";
 
 function parseJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -214,23 +224,61 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
     .status-superseded { background: #d2992233; color: #d29922; }
     .status-deprecated { background: #da363333; color: #f85149; }
     .card-body { font-size: 0.875rem; color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow-y: auto; }
-    .card-footer { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border); padding-top: 10px; margin-top: auto; font-size: 0.75rem; color: var(--text-muted); }
-    .card-actions { display: flex; gap: 6px; }
+    .card-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 10px; margin-top: auto; font-size: 0.75rem; color: var(--text-muted); }
+    .card-actions { display: flex; gap: 6px; flex-wrap: wrap; }
     .action-btn { padding: 4px 8px; font-size: 0.75rem; border-radius: 4px; }
+    .action-btn.btn-confirm { background: #23863622; color: #3fb950; border-color: #23863666; }
+    .action-btn.btn-confirm:hover { background: var(--success); color: #ffffff; }
+    .action-btn.btn-replace { background: #d2992222; color: var(--warning); border-color: #d2992266; }
+    .action-btn.btn-replace:hover { background: var(--warning); color: #0d1117; }
+    [data-theme="light"] .action-btn.btn-confirm { color: #1a7f37; }
+    [data-theme="light"] .action-btn.btn-replace { color: #9a6700; }
     .record-note { font-size: 0.75rem; color: var(--text-muted); }
     .record-note.warning { color: var(--warning); }
     .badge-source { background: #58a6ff22; color: #58a6ff; }
     .badge-preference { background: #23863622; color: #3fb950; }
+    [data-theme="light"] .badge-status,
+    [data-theme="light"] .badge-preference,
+    [data-theme="light"] .status-active { color: #1a7f37; }
+    [data-theme="light"] .status-superseded { color: #9a6700; }
+    [data-theme="light"] .status-deprecated { color: #cf222e; }
+    [data-theme="light"] .badge-source { color: #0969da; }
     .modal-overlay {
       position: fixed; top: 0; left: 0; right: 0; bottom: 0;
       background: rgba(0,0,0,0.7); display: none; justify-content: center; align-items: center; z-index: 1000;
     }
-    .modal { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; width: 90%; max-width: 550px; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+    .modal { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; width: 90%; max-width: 580px; max-height: 90vh; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+    .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 600px) { .form-row { grid-template-columns: 1fr; } }
     .form-group { display: flex; flex-direction: column; gap: 6px; }
     .form-group label { font-size: 0.85rem; font-weight: 600; color: var(--text-heading); }
     .form-group input, .form-group textarea, .form-group select {
       background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-family: inherit;
     }
+    .graph-toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
+    .graph-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .metric-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
+    .metric-card.alert { border-color: var(--warning); }
+    .metric-value { font-size: 1.6rem; font-weight: 700; color: var(--text-heading); }
+    .metric-label { font-size: 0.8rem; color: var(--text-muted); }
+    .graph-container { display: flex; flex-direction: column; gap: 20px; }
+    .graph-section { display: flex; flex-direction: column; gap: 12px; }
+    .graph-section-title { font-size: 1rem; font-weight: 600; color: var(--text-heading); display: flex; align-items: center; gap: 8px; }
+    .chain-list { display: flex; flex-direction: column; gap: 12px; }
+    .chain-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+    .chain-summary { font-size: 0.85rem; color: var(--text-muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .chain-summary-link { color: var(--text-heading); font-weight: 600; }
+    .chain-flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; }
+    .chain-arrow { align-self: center; font-size: 0.8rem; font-weight: 600; color: var(--warning); padding: 4px 10px; border-radius: 12px; background: #d299221a; border: 1px solid #d2992244; white-space: nowrap; }
+    .graph-nodes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+    .graph-node-card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; min-width: 220px; flex: 1 1 240px; cursor: pointer; text-align: start; transition: border-color 0.15s; }
+    .graph-node-card:hover { border-color: var(--primary); }
+    .graph-node-card.overdue { border-color: var(--warning); }
+    .graph-node-card.superseded { opacity: 0.72; border-style: dashed; }
+    .graph-node-card.deprecated { opacity: 0.55; border-color: var(--danger); }
+    .graph-inspector { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    .inspector-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.8rem; color: var(--text-muted); align-items: center; }
+    .inspector-links { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .empty-state { text-align: center; padding: 60px 20px; color: var(--text-muted); }
   </style>
 </head>
@@ -238,7 +286,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
   <header>
     <div class="logo-area">
       <h1>🧠 MindGate (بوابة العقل)</h1>
-      <span class="badge badge-status">v1.6.1 Active</span>
+      <span class="badge badge-status">v1.7.0 Active</span>
       <span class="badge" style="background:#8957e522;color:#d2a8ff;border-color:#8957e566;">Node2Shell Shield Active</span>
     </div>
     <div class="controls">
@@ -254,6 +302,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       <button class="tab-btn active" id="tabMem">📌 الذكريات والقرارات</button>
       <button class="tab-btn" id="tabSes">🔄 سجل تسليم الجلسات (Handoffs)</button>
       <button class="tab-btn" id="tabPref">⚙️ تفضيلات المطور العامة</button>
+      <button class="tab-btn" id="tabGraph">🕸️ خريطة القرارات (Graph)</button>
     </div>
 
     <!-- TAB 1: MEMORIES -->
@@ -296,47 +345,69 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
     <!-- TAB 3: PREFERENCES -->
     <div id="view-preferences" style="display:none;">
       <div style="display:flex; justify-content:space-between; margin-bottom:16px; align-items:center;">
-        <h2 style="font-size:1.1rem; color:var(--text-heading);">تفضيلات المطور وقواعد الكود العامة</h2>
+        <h2 id="lblPrefTitle" style="font-size:1.1rem; color:var(--text-heading);">تفضيلات المطور وقواعد الكود العامة</h2>
         <button class="btn btn-primary" id="addPreferenceBtn">➕ إضافة تفضيل جديد</button>
       </div>
       <div id="prefList" class="grid"></div>
     </div>
+
+    <!-- TAB 4: DECISION & ASSUMPTION GRAPH -->
+    <div id="view-graph" style="display:none;">
+      <div class="graph-toolbar">
+        <h2 id="lblGraphTitle" style="font-size:1.1rem; color:var(--text-heading);">خريطة القرارات والافتراضات (Decision &amp; Assumption Graph)</h2>
+        <button id="refreshGraphBtn">🔄 تحديث الخريطة</button>
+      </div>
+      <div class="graph-metrics" id="graphSummary"></div>
+      <div class="graph-container" id="graphContainer"></div>
+    </div>
   </div>
 
-  <!-- ADD / EDIT MEMORY MODAL -->
+  <!-- ADD / EDIT / REPLACE MEMORY MODAL -->
   <div class="modal-overlay" id="memoryModal">
     <div class="modal">
       <h3 id="modalTitle" style="color:var(--text-heading);">إضافة قرار معماري أو سياق جديد</h3>
       <input type="hidden" id="editId">
-      <div class="form-group">
-        <label>مساحة العمل (Workspace):</label>
-        <input type="text" id="mWorkspace" value="global">
+      <div class="form-row">
+        <div class="form-group">
+          <label for="mWorkspace">مساحة العمل (Workspace):</label>
+          <input type="text" id="mWorkspace" value="global">
+        </div>
+        <div class="form-group">
+          <label for="mCategory">التصنيف:</label>
+          <select id="mCategory">
+            <option value="architecture">معمارية (architecture)</option>
+            <option value="decision" selected>قرار (decision)</option>
+            <option value="assumption">افتراض (assumption)</option>
+            <option value="bugfix">حل مشكلة (bugfix)</option>
+            <option value="convention">اتفاقية كود (convention)</option>
+            <option value="context">سياق (context)</option>
+          </select>
+        </div>
       </div>
       <div class="form-group">
-        <label>التصنيف:</label>
-        <select id="mCategory">
-          <option value="architecture">معمارية (architecture)</option>
-          <option value="decision" selected>قرار (decision)</option>
-          <option value="assumption">افتراض (assumption)</option>
-          <option value="bugfix">حل مشكلة (bugfix)</option>
-          <option value="convention">اتفاقية كود (convention)</option>
-          <option value="context">سياق (context)</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>العنوان:</label>
+        <label for="mTitle">العنوان:</label>
         <input type="text" id="mTitle" placeholder="مثال: اعتماد نمط Clean Architecture">
       </div>
       <div class="form-group">
-        <label>المحتوى والشرح:</label>
+        <label for="mContent">المحتوى والشرح:</label>
         <textarea id="mContent" rows="5" placeholder="التفاصيل والقيود والحل المعتمد..."></textarea>
       </div>
-      <div class="form-group">
-        <label>الوسوم (مفصولة بفاصلة):</label>
-        <input type="text" id="mTags" placeholder="api, sqlite, auth">
+      <div class="form-row">
+        <div class="form-group">
+          <label for="mOwner">المالك (Owner - اختياري):</label>
+          <input type="text" id="mOwner" placeholder="مثال: backend-team">
+        </div>
+        <div class="form-group">
+          <label for="mReviewDate">تاريخ المراجعة (YYYY-MM-DD):</label>
+          <input type="date" id="mReviewDate" placeholder="YYYY-MM-DD">
+        </div>
       </div>
       <div class="form-group">
-        <label>يلغي قرار سابق (Supersedes ID - اختياري):</label>
+        <label for="mTags">الوسوم (مفصولة بفاصلة):</label>
+        <input type="text" id="mTags" placeholder="api, sqlite, auth">
+      </div>
+      <div class="form-group" id="supersedesGroup">
+        <label for="mSupersedes">يلغي قرار سابق (Supersedes ID - اختياري):</label>
         <input type="number" id="mSupersedes" placeholder="رقم المعرف ID للقرار السابق الذي تم إلغاؤه">
       </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:8px;">
@@ -349,6 +420,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
   <script nonce="${nonce}">
     let currentWorkspace = 'all';
     let currentTab = 'memories';
+    let modalMode = 'create';
     let isRtl = true;
     let searchTimer = null;
 
@@ -375,7 +447,14 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       isRtl = !isRtl;
       document.documentElement.dir = isRtl ? 'rtl' : 'ltr';
       document.documentElement.lang = isRtl ? 'ar' : 'en';
-      document.getElementById('langBtn').innerText = isRtl ? '🌐 English' : '🌐 العربية';
+      document.getElementById('langBtn').textContent = isRtl ? '🌐 English' : '🌐 العربية';
+      document.getElementById('lblAdd').textContent = isRtl ? 'إضافة قرار / ذكرى' : 'Add Decision / Memory';
+      document.getElementById('lblExport').textContent = isRtl ? 'تصدير Snapshot' : 'Export Snapshot';
+      document.getElementById('tabMem').textContent = isRtl ? '📌 الذكريات والقرارات' : '📌 Memories & Decisions';
+      document.getElementById('tabSes').textContent = isRtl ? '🔄 سجل تسليم الجلسات (Handoffs)' : '🔄 Session Handoffs';
+      document.getElementById('tabPref').textContent = isRtl ? '⚙️ تفضيلات المطور العامة' : '⚙️ Preferences';
+      document.getElementById('tabGraph').textContent = isRtl ? '🕸️ خريطة القرارات (Graph)' : '🕸️ Decision Graph';
+      document.getElementById('refreshGraphBtn').textContent = isRtl ? '🔄 تحديث الخريطة' : '🔄 Refresh Graph';
     }
 
     function switchTab(tab) {
@@ -384,9 +463,11 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       document.getElementById('view-memories').style.display = tab === 'memories' ? 'block' : 'none';
       document.getElementById('view-sessions').style.display = tab === 'sessions' ? 'block' : 'none';
       document.getElementById('view-preferences').style.display = tab === 'preferences' ? 'block' : 'none';
+      document.getElementById('view-graph').style.display = tab === 'graph' ? 'block' : 'none';
       if (tab === 'memories') { document.getElementById('tabMem').classList.add('active'); loadMemories(); }
       if (tab === 'sessions') { document.getElementById('tabSes').classList.add('active'); loadSessions(); }
       if (tab === 'preferences') { document.getElementById('tabPref').classList.add('active'); loadPreferences(); }
+      if (tab === 'graph') { document.getElementById('tabGraph').classList.add('active'); loadGraph(); }
     }
 
     async function loadWorkspaces() {
@@ -407,7 +488,9 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
     function selectWorkspace(ws) {
       currentWorkspace = ws;
       loadWorkspaces();
-      loadMemories();
+      if (currentTab === 'graph') loadGraph();
+      else if (currentTab === 'sessions') loadSessions();
+      else loadMemories();
     }
 
     async function loadMemories() {
@@ -430,7 +513,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
         const card = element('div', 'card ' + (m.status || 'active'));
         const header = element('div', 'card-header');
         header.append(
-          element('span', 'card-title', '#' + m.id + ' ' + m.title),
+          element('span', 'card-title', '#' + m.id + ' ' + (m.title || '')),
           element('span', 'cat-badge cat-' + (m.category || 'decision'), m.category || 'decision')
         );
         const statusDetails = element('div');
@@ -451,13 +534,20 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
           statusDetails.append(element('div', 'record-note', 'تم استبداله بالقرار #' + m.superseded_by));
         }
         const actions = element('div', 'card-actions');
+        actions.append(button('action-btn', 'تعديل', () => openEditModal(m)));
+        if (m.category === 'assumption' && m.status === 'active') {
+          actions.append(
+            button('action-btn btn-confirm', 'تأكيد (+30 يوم)', () => confirmAssumptionMem(m.id)),
+            button('action-btn btn-replace', 'استبدال', () => openReplaceModal(m))
+          );
+        }
         actions.append(
           button('action-btn', 'تعطيل', () => deprecateMem(m.id)),
           button('action-btn btn-danger', 'حذف', () => deleteMem(m.id))
         );
         const footer = element('div', 'card-footer');
         footer.append(element('div', '', (m.workspace || '') + ' • ' + (m.created_at || '')), actions);
-        card.append(header, statusDetails, element('div', 'card-body', m.content), footer);
+        card.append(header, statusDetails, element('div', 'card-body', m.content || ''), footer);
         grid.append(card);
       }
       for (const m of reviewItems) {
@@ -473,11 +563,27 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       searchTimer = setTimeout(loadMemories, 300);
     }
 
+    async function confirmAssumptionMem(id) {
+      const res = await fetch('/api/assumptions/' + id + '/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'confirm', source_agent: 'mindgate-ui' })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || 'تعذر تأكيد الافتراض.');
+        return;
+      }
+      loadMemories();
+      if (currentTab === 'graph') loadGraph();
+    }
+
     async function deleteMem(id) {
       if (!confirm('هل أنت متأكد من حذف الذكرى #' + id + '؟')) return;
       await fetch('/api/memories/' + id, { method: 'DELETE' });
       loadMemories();
       loadWorkspaces();
+      if (currentTab === 'graph') loadGraph();
     }
 
     async function deprecateMem(id) {
@@ -489,39 +595,133 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
         body: JSON.stringify({ reason })
       });
       loadMemories();
+      if (currentTab === 'graph') loadGraph();
+    }
+
+    function setModalMode(mode) {
+      modalMode = mode;
+      document.getElementById('mWorkspace').disabled = mode === 'replace';
+      document.getElementById('mCategory').disabled = mode === 'replace';
+      document.getElementById('mTags').disabled = mode === 'replace';
+      document.getElementById('supersedesGroup').style.display = mode === 'create' ? 'flex' : 'none';
     }
 
     function openNewModal() {
+      setModalMode('create');
       document.getElementById('editId').value = '';
+      document.getElementById('modalTitle').textContent = 'إضافة قرار معماري أو سياق جديد';
+      document.getElementById('saveMemoryBtn').textContent = 'حفظ في الذاكرة';
+      document.getElementById('mWorkspace').value = currentWorkspace !== 'all' ? currentWorkspace : 'global';
+      document.getElementById('mCategory').value = 'decision';
       document.getElementById('mTitle').value = '';
       document.getElementById('mContent').value = '';
       document.getElementById('mTags').value = '';
+      document.getElementById('mOwner').value = '';
+      document.getElementById('mReviewDate').value = '';
       document.getElementById('mSupersedes').value = '';
-      if (currentWorkspace !== 'all') document.getElementById('mWorkspace').value = currentWorkspace;
+      document.getElementById('memoryModal').style.display = 'flex';
+    }
+
+    function openEditModal(m) {
+      setModalMode('edit');
+      document.getElementById('editId').value = String(m.id || '');
+      document.getElementById('modalTitle').textContent = 'تعديل السجل #' + m.id;
+      document.getElementById('saveMemoryBtn').textContent = 'حفظ التعديلات';
+      document.getElementById('mWorkspace').value = m.workspace || 'global';
+      document.getElementById('mCategory').value = m.category || 'decision';
+      document.getElementById('mTitle').value = m.title || '';
+      document.getElementById('mContent').value = m.content || '';
+      document.getElementById('mTags').value = m.tags || '';
+      document.getElementById('mOwner').value = m.owner || '';
+      document.getElementById('mReviewDate').value = m.review_date || '';
+      document.getElementById('mSupersedes').value = m.supersedes || '';
+      document.getElementById('memoryModal').style.display = 'flex';
+    }
+
+    function openReplaceModal(m) {
+      setModalMode('replace');
+      document.getElementById('editId').value = String(m.id || '');
+      document.getElementById('modalTitle').textContent = 'استبدال الافتراض #' + m.id + ' (يُحفظ القديم كـ superseded)';
+      document.getElementById('saveMemoryBtn').textContent = 'اعتماد الاستبدال';
+      document.getElementById('mWorkspace').value = m.workspace || 'global';
+      document.getElementById('mCategory').value = 'assumption';
+      document.getElementById('mTitle').value = m.title || '';
+      document.getElementById('mContent').value = m.content || '';
+      document.getElementById('mTags').value = m.tags || '';
+      document.getElementById('mOwner').value = m.owner || '';
+      document.getElementById('mReviewDate').value = '';
+      document.getElementById('mSupersedes').value = String(m.id || '');
       document.getElementById('memoryModal').style.display = 'flex';
     }
 
     function closeModal(id) { document.getElementById(id).style.display = 'none'; }
 
     async function saveMemory() {
+      const editId = document.getElementById('editId').value.trim();
       const workspace = document.getElementById('mWorkspace').value.trim() || 'global';
       const category = document.getElementById('mCategory').value;
       const title = document.getElementById('mTitle').value.trim();
       const content = document.getElementById('mContent').value.trim();
       const tags = document.getElementById('mTags').value.split(',').map(t => t.trim()).filter(Boolean);
+      const owner = document.getElementById('mOwner').value.trim();
+      const reviewDate = document.getElementById('mReviewDate').value.trim();
       const supersedesRaw = document.getElementById('mSupersedes').value;
       const supersedes = supersedesRaw ? Number(supersedesRaw) : undefined;
 
       if (!title || !content) { alert('العنوان والمحتوى حقول إلزامية.'); return; }
 
-      await fetch('/api/memories', {
+      let url = '/api/memories';
+      let bodyPayload;
+      if (modalMode === 'replace' && editId) {
+        url = '/api/assumptions/' + editId + '/resolve';
+        bodyPayload = {
+          action: 'replace',
+          title,
+          content,
+          owner,
+          review_date: reviewDate || undefined,
+          source_agent: 'mindgate-ui'
+        };
+      } else if (editId) {
+        url = '/api/memories/' + editId + '/update';
+        bodyPayload = {
+          workspace,
+          category,
+          title,
+          content,
+          tags,
+          owner,
+          review_date: reviewDate || undefined,
+          source_agent: 'mindgate-ui'
+        };
+      } else {
+        bodyPayload = {
+          workspace,
+          category,
+          title,
+          content,
+          tags,
+          supersedes,
+          owner: owner || undefined,
+          review_date: reviewDate || undefined,
+          source_agent: 'mindgate-ui'
+        };
+      }
+
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workspace, category, title, content, tags, supersedes, source_agent: 'mindgate-ui' })
+        body: JSON.stringify(bodyPayload)
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || 'حدث خطأ أثناء الحفظ.');
+        return;
+      }
       closeModal('memoryModal');
       loadMemories();
       loadWorkspaces();
+      if (currentTab === 'graph') loadGraph();
     }
 
     async function loadSessions() {
@@ -599,6 +799,248 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       if (res.ok) loadPreferences();
     }
 
+    async function loadGraph() {
+      const wsParam = currentWorkspace !== 'all' ? currentWorkspace : '';
+      const params = new URLSearchParams({ workspace: wsParam });
+      const res = await fetch('/api/graph?' + params.toString());
+      const data = await res.json();
+      const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+      const edges = Array.isArray(data.edges) ? data.edges : [];
+      const overdueSet = new Set(Array.isArray(data.overdue_ids) ? data.overdue_ids : []);
+
+      const summaryEl = document.getElementById('graphSummary');
+      const containerEl = document.getElementById('graphContainer');
+
+      function metricCard(label, value, isAlert) {
+        const card = element('div', isAlert ? 'metric-card alert' : 'metric-card');
+        card.append(
+          element('div', 'metric-value', String(value)),
+          element('div', 'metric-label', label)
+        );
+        return card;
+      }
+
+      summaryEl.replaceChildren(
+        metricCard('العقد (Nodes)', nodes.length, false),
+        metricCard('روابط الاستبدال (Links)', edges.length, false),
+        metricCard('تنبيهات التأخير (Overdue Alerts)', overdueSet.size, overdueSet.size > 0)
+      );
+
+      containerEl.replaceChildren();
+      if (nodes.length === 0) {
+        containerEl.append(element('div', 'empty-state', 'لا توجد عقد أو قرارات في هذه المساحة لعرضها في الخريطة.'));
+        return;
+      }
+
+      const nodeMap = new Map();
+      for (const n of nodes) {
+        if (n && n.id !== undefined) nodeMap.set(n.id, n);
+      }
+
+      const inspector = element('div', 'graph-inspector');
+      inspector.append(element('div', 'record-note', 'انقر على أي بطاقة عقدة في الخريطة لمعاينة التفاصيل الكاملة أو تنفيذ الإجراءات.'));
+
+      function inspectNode(n) {
+        if (!n) return;
+        const isOverdue = overdueSet.has(n.id);
+        const head = element('div', 'card-header');
+        head.append(
+          element('span', 'card-title', '#' + n.id + ' ' + (n.title || '')),
+          element('span', 'cat-badge cat-' + (n.category || 'decision'), n.category || 'decision')
+        );
+        const meta = element('div', 'inspector-meta');
+        meta.append(element('span', 'status-badge status-' + (n.status || 'active'), n.status || 'active'));
+        if (isOverdue) meta.append(element('span', 'record-note warning', '⚠️ افتراض متأخر عن المراجعة'));
+        if (n.workspace) meta.append(element('span', '', 'مساحة العمل: ' + n.workspace));
+        if (n.owner) meta.append(element('span', '', 'المالك: ' + n.owner));
+        if (n.review_date) meta.append(element('span', '', 'المراجعة: ' + n.review_date));
+        if (n.tags) meta.append(element('span', '', 'الوسوم: ' + n.tags));
+        if (n.source_agent) meta.append(element('span', 'badge badge-source', n.source_agent));
+
+        const body = element('div', 'card-body', n.content || '');
+        const linksRow = element('div', 'inspector-links');
+        if (n.supersedes) {
+          for (const rawId of String(n.supersedes).split(',')) {
+            const targetId = Number(rawId.trim());
+            const targetNode = nodeMap.get(targetId);
+            if (targetNode) {
+              linksRow.append(button('action-btn', '⚡ يستبدل #' + targetNode.id + ' ' + (targetNode.title || ''), () => inspectNode(targetNode)));
+            }
+          }
+        }
+        if (n.superseded_by) {
+          const replacement = nodeMap.get(n.superseded_by);
+          if (replacement) {
+            linksRow.append(button('action-btn', '↪ استُبدل بـ #' + replacement.id + ' ' + (replacement.title || ''), () => inspectNode(replacement)));
+          }
+        }
+
+        const actions = element('div', 'card-actions');
+        actions.append(button('action-btn', 'تعديل', () => openEditModal(n)));
+        if (n.category === 'assumption' && n.status === 'active') {
+          actions.append(
+            button('action-btn btn-confirm', 'تأكيد (+30 يوم)', () => confirmAssumptionMem(n.id)),
+            button('action-btn btn-replace', 'استبدال', () => openReplaceModal(n))
+          );
+        }
+        actions.append(
+          button('action-btn', 'فتح في تبويب الذكريات', () => {
+            const searchEl = document.getElementById('searchInput');
+            if (searchEl) searchEl.value = n.title || '';
+            const statusEl = document.getElementById('statusFilter');
+            if (statusEl) statusEl.value = 'all';
+            switchTab('memories');
+          })
+        );
+
+        inspector.replaceChildren(head, meta, body);
+        if (linksRow.children.length > 0) inspector.append(linksRow);
+        inspector.append(actions);
+        if (typeof inspector.scrollIntoView === 'function') {
+          inspector.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      }
+
+      function buildNodeCard(n) {
+        const isOverdue = overdueSet.has(n.id);
+        const cardClass = 'graph-node-card ' + (n.status || 'active') + (isOverdue ? ' overdue' : '');
+        const card = element('div', cardClass);
+        const head = element('div', 'card-header');
+        head.append(
+          element('span', 'card-title', '#' + (n.id ?? '') + ' ' + (n.title || '')),
+          element('span', 'cat-badge cat-' + (n.category || 'decision'), n.category || 'decision')
+        );
+        const meta = element('div', 'inspector-meta');
+        meta.append(element('span', 'status-badge status-' + (n.status || 'active'), n.status || 'active'));
+        if (isOverdue) {
+          meta.append(element('span', 'record-note warning', '⚠️ متأخر'));
+        }
+        const preview = element('div', 'record-note', n.content || '');
+        const footParts = [];
+        if (n.workspace) footParts.push(n.workspace);
+        if (n.owner) footParts.push(n.owner);
+        if (n.review_date) footParts.push(n.review_date);
+        const foot = element('div', 'record-note', footParts.join(' • '));
+        card.append(head, meta, preview, foot);
+        card.addEventListener('click', () => inspectNode(n));
+        return card;
+      }
+
+      const outMap = new Map();
+      const inSet = new Set();
+      const linkedIds = new Set();
+      for (const e of edges) {
+        linkedIds.add(e.from);
+        linkedIds.add(e.to);
+        inSet.add(e.to);
+        if (!outMap.has(e.from)) outMap.set(e.from, []);
+        outMap.get(e.from).push(e.to);
+      }
+
+      const chains = [];
+      const visitedEdges = new Set();
+      function buildChainsFrom(startId) {
+        const stack = [[startId]];
+        while (stack.length > 0 && chains.length < 200) {
+          const path = stack.pop();
+          const tail = path[path.length - 1];
+          const nexts = outMap.get(tail) || [];
+          let extended = false;
+          for (let i = nexts.length - 1; i >= 0; i--) {
+            const nextId = nexts[i];
+            const edgeKey = tail + '->' + nextId;
+            if (!path.includes(nextId)) {
+              visitedEdges.add(edgeKey);
+              stack.push([...path, nextId]);
+              extended = true;
+            } else if (!visitedEdges.has(edgeKey)) {
+              visitedEdges.add(edgeKey);
+              chains.push([...path, nextId]);
+              extended = true;
+            }
+          }
+          if (!extended && path.length > 1) {
+            chains.push(path);
+          }
+        }
+      }
+
+      for (const head of outMap.keys()) {
+        if (!inSet.has(head)) buildChainsFrom(head);
+      }
+      for (const e of edges) {
+        if (!visitedEdges.has(e.from + '->' + e.to)) {
+          buildChainsFrom(e.from);
+        }
+      }
+
+      const overdueNodes = nodes.filter(n => overdueSet.has(n.id));
+      if (overdueNodes.length > 0) {
+        const overdueSection = element('div', 'graph-section');
+        overdueSection.append(element('div', 'graph-section-title', '⚠️ افتراضات متأخرة تحتاج إلى مراجعة (' + overdueNodes.length + ')'));
+        const overdueGrid = element('div', 'graph-nodes-grid');
+        for (const n of overdueNodes) {
+          const card = buildNodeCard(n);
+          if (n.category === 'assumption' && n.status === 'active') {
+            const quickRow = element('div', 'card-actions');
+            const confirmBtn = button('action-btn btn-confirm', 'تأكيد (+30 يوم)', (ev) => {
+              if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+              confirmAssumptionMem(n.id);
+            });
+            const replaceBtn = button('action-btn btn-replace', 'استبدال', (ev) => {
+              if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+              openReplaceModal(n);
+            });
+            quickRow.append(confirmBtn, replaceBtn);
+            card.append(quickRow);
+          }
+          overdueGrid.append(card);
+        }
+        overdueSection.append(overdueGrid);
+        containerEl.append(overdueSection);
+      }
+
+      if (chains.length > 0) {
+        const chainsSection = element('div', 'graph-section');
+        chainsSection.append(element('div', 'graph-section-title', '⚡ سلاسل الاستبدال والقرارات المرتبطة (' + chains.length + ')'));
+        const chainList = element('div', 'chain-list');
+        for (const path of chains) {
+          const chainCard = element('div', 'chain-card');
+          const summary = element('div', 'chain-summary');
+          const flow = element('div', 'chain-flow');
+          for (let i = 0; i < path.length; i++) {
+            const nodeId = path[i];
+            const nodeObj = nodeMap.get(nodeId) || { id: nodeId, title: '#' + nodeId };
+            const labelText = '#' + nodeObj.id + ' ' + (nodeObj.title || '');
+            summary.append(element('span', 'chain-summary-link', labelText));
+            flow.append(buildNodeCard(nodeObj));
+            if (i < path.length - 1) {
+              summary.append(element('span', '', ' ⚡ يستبدل '));
+              flow.append(element('span', 'chain-arrow', '⚡ يستبدل'));
+            }
+          }
+          chainCard.append(summary, flow);
+          chainList.append(chainCard);
+        }
+        chainsSection.append(chainList);
+        containerEl.append(chainsSection);
+      }
+
+      const standaloneNodes = nodes.filter(n => !linkedIds.has(n.id));
+      if (standaloneNodes.length > 0) {
+        const standaloneSection = element('div', 'graph-section');
+        standaloneSection.append(element('div', 'graph-section-title', '📌 عقد مستقلة (' + standaloneNodes.length + ')'));
+        const standaloneGrid = element('div', 'graph-nodes-grid');
+        for (const n of standaloneNodes) {
+          standaloneGrid.append(buildNodeCard(n));
+        }
+        standaloneSection.append(standaloneGrid);
+        containerEl.append(standaloneSection);
+      }
+
+      containerEl.append(inspector);
+    }
+
     function exportSnapshot() {
       const wsParam = currentWorkspace !== 'all' ? currentWorkspace : '';
       window.open('/api/export?' + new URLSearchParams({ workspace: wsParam }), '_blank', 'noopener');
@@ -611,6 +1053,8 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
     document.getElementById('tabMem').addEventListener('click', () => switchTab('memories'));
     document.getElementById('tabSes').addEventListener('click', () => switchTab('sessions'));
     document.getElementById('tabPref').addEventListener('click', () => switchTab('preferences'));
+    document.getElementById('tabGraph').addEventListener('click', () => switchTab('graph'));
+    document.getElementById('refreshGraphBtn').addEventListener('click', loadGraph);
     document.getElementById('searchInput').addEventListener('input', debounceSearch);
     document.getElementById('catFilter').addEventListener('change', loadMemories);
     document.getElementById('statusFilter').addEventListener('change', loadMemories);
@@ -618,6 +1062,9 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
     document.getElementById('addPreferenceBtn').addEventListener('click', addPreference);
     document.getElementById('cancelMemoryBtn').addEventListener('click', () => closeModal('memoryModal'));
     document.getElementById('saveMemoryBtn').addEventListener('click', saveMemory);
+    document.getElementById('memoryModal').addEventListener('click', (e) => {
+      if (e.target === document.getElementById('memoryModal')) closeModal('memoryModal');
+    });
 
     // Init
     loadWorkspaces();
@@ -726,16 +1173,7 @@ export function startDashboardServer(options: {
           const sourceAgent = typeof body.source_agent === "string" ? body.source_agent : "mindgate-ui";
 
           if (category === "assumption") {
-            let reviewDate: string | undefined;
-            try {
-              reviewDate = optionalReviewDate(body.review_date);
-            } catch (err) {
-              if (err instanceof ToolInputError) {
-                sendJson(res, 400, { error: err.message });
-                return;
-              }
-              throw err;
-            }
+            const reviewDate = optionalReviewDate(body.review_date);
             const { record, redactions } = store.recordAssumption({
               workspace,
               title,
@@ -764,7 +1202,83 @@ export function startDashboardServer(options: {
           return;
         }
 
-        // 4. Memory by ID (deprecate, delete)
+        // 4. Memory by ID (update, deprecate, delete) & Assumption resolve
+        const updateMatch = pathname.match(/^\/api\/memories\/(\d+)\/update$/);
+        if (updateMatch && method === "POST") {
+          const id = parseInt(updateMatch[1], 10);
+          const body = await parseJsonBody(req);
+          const workspace = optionalString(body.workspace, "workspace", LIMITS.workspaceMax);
+          const category = optionalCategory(body.category);
+          const title = optionalString(body.title, "title", LIMITS.titleMax);
+          const content = optionalString(body.content, "content", LIMITS.contentMax);
+          const tags = optionalStringArray(body.tags, "tags", LIMITS.tagsMax, LIMITS.tagMax);
+          const status = optionalMemoryStatus(body.status);
+          const owner = optionalString(body.owner, "owner", LIMITS.ownerMax);
+          const reviewDate = body.review_date === null
+            ? null
+            : optionalReviewDate(body.review_date);
+          const sourceAgent = optionalString(body.source_agent, "source_agent", LIMITS.sourceAgentMax);
+
+          const result = store.updateMemory({
+            id,
+            workspace,
+            category,
+            title,
+            content,
+            tags,
+            status,
+            owner,
+            reviewDate,
+            sourceAgent,
+          });
+          if (!result) {
+            sendJson(res, 404, { error: "Memory not found." });
+            return;
+          }
+          scheduleMemoryEmbedding(store, result.record);
+          sendJson(res, 200, {
+            status: "updated",
+            record: result.record,
+            redactions: result.redactions,
+          });
+          return;
+        }
+
+        const resolveAssumptionMatch = pathname.match(/^\/api\/assumptions\/(\d+)\/resolve$/);
+        if (resolveAssumptionMatch && method === "POST") {
+          const id = parseInt(resolveAssumptionMatch[1], 10);
+          const body = await parseJsonBody(req);
+          const action = requiredConfirmAction(body.action);
+          const reviewDate = optionalReviewDate(body.review_date);
+          const title = optionalString(body.title, "title", LIMITS.titleMax);
+          const content = optionalString(body.content, "content", LIMITS.contentMax);
+          const owner = optionalString(body.owner, "owner", LIMITS.ownerMax);
+          const sourceAgent = optionalString(body.source_agent, "source_agent", LIMITS.sourceAgentMax);
+
+          const result = store.confirmAssumption({
+            id,
+            action,
+            reviewDate,
+            title,
+            content,
+            owner,
+            sourceAgent,
+          });
+          if (!result) {
+            sendJson(res, 404, { error: "Assumption not found." });
+            return;
+          }
+          if (result.action === "replaced") {
+            scheduleMemoryEmbedding(store, result.record);
+          }
+          sendJson(res, 200, {
+            status: result.action,
+            record: result.record,
+            redactions: result.redactions,
+          });
+          return;
+        }
+
         const deprecateMatch = pathname.match(/^\/api\/memories\/(\d+)\/deprecate$/);
         if (deprecateMatch && method === "POST") {
           const id = parseInt(deprecateMatch[1], 10);
@@ -837,8 +1351,26 @@ export function startDashboardServer(options: {
           return;
         }
 
+        // 8. Decision & Assumption Relationship Graph
+        if (pathname === "/api/graph" && method === "GET") {
+          const workspace = parsedUrl.searchParams.get("workspace") || undefined;
+          const limitRaw = parsedUrl.searchParams.get("limit");
+          let limit: number | undefined;
+          if (limitRaw !== null && limitRaw !== "") {
+            const parsedNum = /^\d+$/.test(limitRaw) ? Number(limitRaw) : Number.NaN;
+            limit = optionalLimit(parsedNum, "limit", 300);
+          }
+          const graph = store.getRelationshipGraph({ workspace, limit });
+          sendJson(res, 200, graph);
+          return;
+        }
+
         sendJson(res, 404, { error: "Not Found" });
       } catch (err: unknown) {
+        if (err instanceof ToolInputError) {
+          sendJson(res, 400, { error: err.message });
+          return;
+        }
         const errorMsg = err instanceof Error ? err.message : String(err);
         sendJson(res, 500, { error: errorMsg });
       }

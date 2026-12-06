@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
-import { MindGateStore } from "../src/db/memoryStore.js";
+import { addDaysIso, MindGateStore, todayIso } from "../src/db/memoryStore.js";
 import { getDashboardHtml, startDashboardServer } from "../src/ui/dashboardServer.js";
 
 const tmpDir = path.join(os.tmpdir(), `mindgate-dashboard-test-${Date.now()}`);
@@ -44,6 +44,12 @@ test("dashboard serves HTML root page on 127.0.0.1", async () => {
   const html = await res.text();
   assert.ok(html.includes("MindGate"));
   assert.ok(html.includes("بوابة العقل"));
+  assert.ok(html.includes("v1.7.0 Active"));
+  assert.ok(html.includes('id="tabGraph"'));
+  assert.ok(html.includes('id="view-graph"'));
+  assert.ok(html.includes('id="mOwner"'));
+  assert.ok(html.includes('id="mReviewDate"'));
+  assert.ok(!html.includes("innerHTML"));
   const csp = res.headers.get("content-security-policy") ?? "";
   const nonce = csp.match(/script-src 'nonce-([^']+)'/)?.[1];
   assert.ok(nonce);
@@ -184,23 +190,54 @@ test("dashboard renders saved HTML and workspace quotes as literal text", async 
     "/api/memories": { memories: [{ id: 1, workspace: payload, content: payload }] },
     "/api/sessions": [{ id: 1, summary: payload }],
     "/api/preferences": [{ key: "test", value: payload }],
+    "/api/graph": {
+      nodes: [
+        {
+          id: 1,
+          workspace: payload,
+          category: "assumption",
+          title: payload,
+          content: payload,
+          status: "active",
+          owner: payload,
+          review_date: "2025-01-01",
+        },
+        {
+          id: 2,
+          workspace: payload,
+          category: "decision",
+          title: "Superseding " + payload,
+          content: payload,
+          status: "active",
+          supersedes: "1",
+        },
+      ],
+      edges: [{ from: 2, to: 1, type: "supersedes" }],
+      overdue_ids: [1],
+    },
   };
   const script = getDashboardHtml().match(/<script [^>]+>([\s\S]*?)<\/script>/)?.[1];
   assert.ok(script);
-  await runInNewContext(script + "\nPromise.all([loadWorkspaces(), loadMemories(), loadSessions(), loadPreferences()])", {
-    document,
-    URLSearchParams,
-    fetch: async (url: string) => ({ json: async () => fixtures[url.split("?")[0]] }),
-  });
+  await runInNewContext(
+    script + "\nPromise.all([loadWorkspaces(), loadMemories(), loadSessions(), loadPreferences(), loadGraph()])",
+    {
+      document,
+      URLSearchParams,
+      fetch: async (url: string) => ({ json: async () => fixtures[url.split("?")[0]] }),
+    }
+  );
 
   function textOf(element: Element): string {
     return element.textContent + element.children.map(textOf).join("");
   }
-  for (const id of ["wsBar", "memoriesGrid", "sessionsList", "prefList"]) {
+  for (const id of ["wsBar", "memoriesGrid", "sessionsList", "prefList", "graphContainer"]) {
     const node = nodes.get(id);
     assert.ok(node, id);
     assert.ok(textOf(node).includes(payload), id);
   }
+  const graphSummary = nodes.get("graphSummary");
+  assert.ok(graphSummary);
+  assert.ok(textOf(graphSummary).includes("2"));
 });
 
 test("dashboard API /api/memories supports assumption creation and validation", async () => {
@@ -235,4 +272,231 @@ test("dashboard API /api/memories supports assumption creation and validation", 
   assert.equal(created.record.owner, "ui-team");
   assert.equal(created.record.review_date, "2099-01-01");
   assert.equal("embedding" in created.record, false);
+});
+
+test("dashboard API /api/memories/:id/update updates records, validates inputs, and returns 404 when missing", async () => {
+  const { record } = store.rememberDecision({
+    workspace: "update-ws",
+    category: "decision",
+    title: "Initial title",
+    content: "Initial content",
+    tags: ["v1"],
+  });
+
+  const okRes = await fetch(`${dashboard.url}/api/memories/${record.id}/update`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({
+      workspace: "update-ws-2",
+      category: "assumption",
+      title: "Updated title",
+      content: "Updated content with token AKIAIOSFODNN7EXAMPLE",
+      tags: ["v2", "edited"],
+      status: "active",
+      owner: "core-team",
+      review_date: "2099-05-01",
+    }),
+  });
+  assert.equal(okRes.status, 200);
+  const okData = (await okRes.json()) as {
+    status: string;
+    redactions: number;
+    record: {
+      id: number;
+      workspace: string;
+      category: string;
+      title: string;
+      content: string;
+      tags: string;
+      owner: string;
+      review_date: string;
+    };
+  };
+  assert.equal(okData.status, "updated");
+  assert.equal(okData.redactions, 1);
+  assert.equal(okData.record.id, record.id);
+  assert.equal(okData.record.workspace, "update-ws-2");
+  assert.equal(okData.record.category, "assumption");
+  assert.equal(okData.record.title, "Updated title");
+  assert.ok(!okData.record.content.includes("AKIAIOSFODNN7EXAMPLE"));
+  assert.equal(okData.record.tags, "v2, edited");
+  assert.equal(okData.record.owner, "core-team");
+  assert.equal(okData.record.review_date, "2099-05-01");
+  assert.equal("embedding" in okData.record, false);
+
+  const badDateRes = await fetch(`${dashboard.url}/api/memories/${record.id}/update`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ review_date: "2026-02-30" }),
+  });
+  assert.equal(badDateRes.status, 400);
+
+  const badStatusRes = await fetch(`${dashboard.url}/api/memories/${record.id}/update`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ status: "bogus" }),
+  });
+  assert.equal(badStatusRes.status, 400);
+
+  const missingRes = await fetch(`${dashboard.url}/api/memories/999999/update`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ title: "Should not exist" }),
+  });
+  assert.equal(missingRes.status, 404);
+});
+
+test("dashboard API /api/assumptions/:id/resolve confirms, replaces, validates, and returns 404 for non-assumptions", async () => {
+  const { record: assumption } = store.recordAssumption({
+    workspace: "resolve-ws",
+    title: "Rate limit assumption",
+    content: "Vendor limit is 100 req/min",
+    owner: "ops",
+    reviewDate: "2020-01-01",
+  });
+  const { record: plainDecision } = store.rememberDecision({
+    workspace: "resolve-ws",
+    category: "decision",
+    title: "Plain decision",
+    content: "Not an assumption",
+  });
+
+  // 1. Confirm (+30 days default)
+  const confirmRes = await fetch(`${dashboard.url}/api/assumptions/${assumption.id}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ action: "confirm" }),
+  });
+  assert.equal(confirmRes.status, 200);
+  const confirmData = (await confirmRes.json()) as {
+    status: string;
+    record: { id: number; review_date: string; status: string };
+  };
+  assert.equal(confirmData.status, "confirmed");
+  assert.equal(confirmData.record.id, assumption.id);
+  assert.equal(confirmData.record.review_date, addDaysIso(todayIso(), 30));
+
+  // 2. Replace (creates new record & supersedes old)
+  const replaceRes = await fetch(`${dashboard.url}/api/assumptions/${assumption.id}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({
+      action: "replace",
+      title: "Updated rate limit assumption",
+      content: "Vendor raised limit to 500 req/min",
+      owner: "platform",
+      review_date: "2099-12-31",
+    }),
+  });
+  assert.equal(replaceRes.status, 200);
+  const replaceData = (await replaceRes.json()) as {
+    status: string;
+    record: { id: number; supersedes: string; title: string; owner: string; review_date: string; status: string };
+  };
+  assert.equal(replaceData.status, "replaced");
+  assert.notEqual(replaceData.record.id, assumption.id);
+  assert.equal(replaceData.record.supersedes, String(assumption.id));
+  assert.equal(replaceData.record.title, "Updated rate limit assumption");
+  assert.equal(replaceData.record.owner, "platform");
+  assert.equal(replaceData.record.review_date, "2099-12-31");
+
+  const history = store.recallContext({ workspace: "resolve-ws", status: "all", includeGlobal: false });
+  const oldRow = history.memories.find((m) => m.id === assumption.id);
+  assert.ok(oldRow);
+  assert.equal(oldRow.status, "superseded");
+  assert.equal(oldRow.superseded_by, replaceData.record.id);
+
+  // 3. Validation errors -> 400
+  const badActionRes = await fetch(`${dashboard.url}/api/assumptions/${assumption.id}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ action: "invalid" }),
+  });
+  assert.equal(badActionRes.status, 400);
+
+  const badDateRes = await fetch(`${dashboard.url}/api/assumptions/${assumption.id}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ action: "confirm", review_date: "2026-02-30" }),
+  });
+  assert.equal(badDateRes.status, 400);
+
+  // 4. Non-assumption and missing -> 404
+  const nonAssumptionRes = await fetch(`${dashboard.url}/api/assumptions/${plainDecision.id}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ action: "confirm" }),
+  });
+  assert.equal(nonAssumptionRes.status, 404);
+
+  const missingRes = await fetch(`${dashboard.url}/api/assumptions/999999/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({ action: "confirm" }),
+  });
+  assert.equal(missingRes.status, 404);
+});
+
+test("dashboard API /api/graph returns linked nodes, edges, overdue_ids and enforces host/origin checks", async () => {
+  const ws = "graph-api-ws";
+  const oldDec = store.rememberDecision({
+    workspace: ws,
+    category: "architecture",
+    title: "Old architecture",
+    content: "Legacy setup",
+  });
+  const newDec = store.rememberDecision({
+    workspace: ws,
+    category: "architecture",
+    title: "New architecture",
+    content: "Modern setup",
+    supersedes: oldDec.record.id,
+  });
+  const overdue = store.recordAssumption({
+    workspace: ws,
+    title: "Expired graph assumption",
+    content: "Needs review",
+    owner: "sec",
+    reviewDate: "2020-01-01",
+  });
+
+  const graphRes = await fetch(`${dashboard.url}/api/graph?workspace=${ws}`);
+  assert.equal(graphRes.status, 200);
+  const graph = (await graphRes.json()) as {
+    nodes: Array<Record<string, unknown>>;
+    edges: Array<{ from: number; to: number; type: string }>;
+    overdue_ids: number[];
+  };
+  assert.equal(graph.nodes.length, 3);
+  assert.ok(graph.nodes.every((n) => !("embedding" in n)));
+  assert.ok(graph.edges.some((e) => e.from === newDec.record.id && e.to === oldDec.record.id && e.type === "supersedes"));
+  assert.ok(graph.overdue_ids.includes(overdue.record.id));
+
+  const limitedRes = await fetch(`${dashboard.url}/api/graph?workspace=${ws}&limit=1`);
+  assert.equal(limitedRes.status, 200);
+  const limited = (await limitedRes.json()) as { nodes: unknown[] };
+  assert.equal(limited.nodes.length, 1);
+
+  const badLimitRes = await fetch(`${dashboard.url}/api/graph?limit=abc`);
+  assert.equal(badLimitRes.status, 400);
+
+  const reboundStatus = await new Promise<number | undefined>((resolve, reject) => {
+    http.get(`${dashboard.url}/api/graph`, {
+      headers: { Host: `rebind.example:${dashboard.port}` },
+    }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on("error", reject);
+  });
+  assert.equal(reboundStatus, 403);
+
+  const badOriginRes = await fetch(`${dashboard.url}/api/graph`, {
+    headers: { Origin: "http://127.0.0.1:1" },
+  });
+  assert.equal(badOriginRes.status, 403);
+
+  const crossSiteRes = await fetch(`${dashboard.url}/api/graph`, {
+    headers: { "sec-fetch-site": "cross-site" },
+  });
+  assert.equal(crossSiteRes.status, 403);
 });

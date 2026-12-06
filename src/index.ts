@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * MindGate (بوابة العقل) v1.6.1 — Model Context Protocol (MCP) Server
+ * MindGate (بوابة العقل) v1.7.0 — Model Context Protocol (MCP) Server
  *
  * A unified, local-first memory & context gateway for Antigravity, OpenCode,
  * Codex, Cursor, and Claude. Mitigates Node2Shell (CVE-2026-111497).
@@ -21,6 +21,7 @@ import {
   ReadResourceRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MindGateStore } from "./db/memoryStore.js";
@@ -32,6 +33,7 @@ import {
   uninstallGitHook,
   captureCommitHandoff,
 } from "./gitHook.js";
+import { runDoctorReport, formatDoctorReport } from "./doctor.js";
 import {
   embedder,
   LocalEmbedder,
@@ -70,7 +72,7 @@ function printInitGuide(): void {
   const scriptPath = path.resolve(__filename).replace(/\\/g, "/");
   console.log(`
 =======================================================================
-🧠 MindGate v1.6.1 (بوابة العقل) — Configuration Generator
+🧠 MindGate v1.7.0 (بوابة العقل) — Configuration Generator
 🛡️ Security Status: ${securityStatus.advisory}
 =======================================================================
 
@@ -189,11 +191,51 @@ Press Ctrl+C to stop the dashboard.
     console.log(`[MindGate] ${res.message}`);
   }
   process.exit(0);
+} else if (process.argv.includes("doctor")) {
+  const asJson = process.argv.includes("--json");
+  const repoIdx = process.argv.indexOf("--repo");
+  const repoDir =
+    repoIdx !== -1 && process.argv[repoIdx + 1] && !process.argv[repoIdx + 1].startsWith("-")
+      ? process.argv[repoIdx + 1]
+      : undefined;
+  const dbIdx = process.argv.indexOf("--db");
+  const dbPath =
+    dbIdx !== -1 && process.argv[dbIdx + 1] && !process.argv[dbIdx + 1].startsWith("-")
+      ? process.argv[dbIdx + 1]
+      : undefined;
+  const report = runDoctorReport({
+    dbPath,
+    repoDir,
+    security: securityStatus,
+  });
+  console.log(asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
+  process.exit(0);
 } else if (process.argv.includes("download-model")) {
   const isMultilingual = process.argv.includes("--multilingual") || process.argv.includes("-m");
-  if (isMultilingual) {
+  const isStatusOnly = process.argv.includes("--status") || process.argv.includes("--check");
+  const forceDownload = process.argv.includes("--force");
+  const {
+    downloadModel,
+    downloadMultilingualModel,
+    DEFAULT_MODEL_DIR,
+    BUNDLED_MODEL_DIR,
+    MULTILINGUAL_MODEL_DIR,
+  } = await import("./embeddings/embedder.js");
+
+  if (isStatusOnly) {
+    const dirs = LocalEmbedder.getProfileStorageDirs();
+    console.log(`[MindGate] Active profile:     ${LocalEmbedder.getActiveProfile()}`);
+    console.log(
+      `[MindGate] Default model:      ${LocalEmbedder.isDefaultAvailable() ? "Available" : "Missing (run: mindgate-mcp download-model)"}`
+    );
+    console.log(`           User dir:           ${dirs.defaultUserDir}`);
+    console.log(`           Bundled repo dir:   ${dirs.bundledDir}`);
+    console.log(
+      `[MindGate] Multilingual model: ${LocalEmbedder.isMultilingualAvailable() ? "Available" : "Not downloaded (run: mindgate-mcp download-model --multilingual)"}`
+    );
+    console.log(`           Multilingual dir:   ${dirs.multilingualUserDir}`);
+  } else if (isMultilingual) {
     console.log("[MindGate] Downloading multilingual ONNX model (paraphrase-multilingual-MiniLM-L12-v2)...");
-    const { downloadMultilingualModel, MULTILINGUAL_MODEL_DIR } = await import("./embeddings/embedder.js");
     try {
       await downloadMultilingualModel((msg) => console.log(msg));
       console.log(`[MindGate] ✅ Multilingual model ready in: ${MULTILINGUAL_MODEL_DIR}`);
@@ -203,16 +245,26 @@ Press Ctrl+C to stop the dashboard.
       console.error("[MindGate] Download failed:", err);
       process.exit(1);
     }
-  } else {
-    const { BUNDLED_MODEL_DIR } = await import("./embeddings/embedder.js");
-    console.log(`[MindGate] Bundled model directory: ${BUNDLED_MODEL_DIR}`);
+  } else if (!forceDownload && LocalEmbedder.isDefaultAvailable()) {
+    const activeDir = fs.existsSync(path.join(DEFAULT_MODEL_DIR, "model.onnx"))
+      ? DEFAULT_MODEL_DIR
+      : BUNDLED_MODEL_DIR;
+    console.log(`[MindGate] Default model directory: ${activeDir}`);
     console.log(`[MindGate] Active profile: ${LocalEmbedder.getActiveProfile()}`);
-    if (LocalEmbedder.isAvailable()) {
-      console.log("[MindGate] ✅ Semantic search model is active.");
-      console.log("[MindGate] To enable high-accuracy multilingual (Arabic <-> English) search, run:");
-      console.log("           mindgate-mcp download-model --multilingual");
-    } else {
-      console.log("[MindGate] ❌ Model files missing. Reinstall: npm install -g mindgate-mcp");
+    console.log("[MindGate] ✅ Default semantic search model is already available.");
+    console.log("[MindGate] To enable high-accuracy multilingual (Arabic <-> English) search, run:");
+    console.log("           mindgate-mcp download-model --multilingual");
+  } else {
+    console.log("[MindGate] Downloading default ONNX model (all-MiniLM-L6-v2, ~23 MB)...");
+    try {
+      await downloadModel("default", (msg) => console.log(msg));
+      console.log(`[MindGate] ✅ Default model ready in: ${DEFAULT_MODEL_DIR}`);
+      console.log(`[MindGate] Active profile: ${LocalEmbedder.getActiveProfile()}`);
+      console.log("[MindGate] Run `mindgate-mcp reindex` to embed any existing memories.");
+      console.log("[MindGate] For Arabic <-> English cross-lingual search, run: mindgate-mcp download-model --multilingual");
+    } catch (err) {
+      console.error("[MindGate] Download failed:", err);
+      process.exit(1);
     }
   }
   process.exit(0);
@@ -222,6 +274,7 @@ Press Ctrl+C to stop the dashboard.
   const forceReindex = process.argv.includes("--force");
   if (!LocalEmbedder.isAvailable()) {
     console.error("[MindGate] ❌ No embedding model files available on disk.");
+    console.error("[MindGate] Run `mindgate-mcp download-model` (or `mindgate-mcp download-model --multilingual`) first.");
     process.exit(1);
   }
   const store = new MindGateStore();
@@ -261,7 +314,7 @@ async function runMcpServer(): Promise<void> {
   const server = new Server(
     {
       name: "mindgate-mcp",
-      version: "1.6.1",
+      version: "1.7.0",
     },
     {
       capabilities: {
@@ -382,6 +435,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "array",
               items: { type: "number" },
               description: "Optional list of memory IDs this record supersedes.",
+            },
+            owner: {
+              type: "string",
+              description: "Optional updated assumption owner or team.",
+            },
+            review_date: {
+              type: "string",
+              description: "Optional updated ISO review date (YYYY-MM-DD), or null to clear.",
             },
           },
           required: ["id"],
@@ -794,6 +855,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         sourceAgent: optionalString(args.source_agent, "source_agent", LIMITS.sourceAgentMax),
         status: optionalMemoryStatus(args.status),
         supersedes: optionalPositiveIntArray(args.supersedes, "supersedes"),
+        owner: optionalString(args.owner, "owner", LIMITS.ownerMax),
+        reviewDate:
+          args.review_date === null
+            ? null
+            : optionalReviewDate(args.review_date),
       });
       // Async re-embedding after update — best-effort, non-blocking
       if (result) {

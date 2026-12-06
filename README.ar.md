@@ -1,10 +1,10 @@
-# 🧠 بوابة العقل — MindGate MCP (`v1.6.1`)
+# 🧠 بوابة العقل — MindGate MCP (`v1.7.0`)
 
 [![npm version](https://img.shields.io/npm/v/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![npm downloads](https://img.shields.io/npm/dm/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Security: Node2Shell Hardened](https://img.shields.io/badge/Security-Node2Shell%20Hardened-06b6d4.svg)](./SECURITY.md)
-[![Version: 1.6.1](https://img.shields.io/badge/MCP-v1.6.1-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
+[![Version: 1.7.0](https://img.shields.io/badge/MCP-v1.7.0-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
 
 **توقف عن إعادة شرح مشروعك للذكاء الاصطناعي كل صباح.**  
 **خادم ذاكرة وسياق محلي 100%** لـ **Cursor** و**Claude Desktop** و**Antigravity** و**Windsurf** و**Codex** — مبني على `SQLite + FTS5`، مع تعتيم تلقائي للأسرار وتوليد تلقائي لملفات قواعد المشروع (`AGENTS.md` / `.cursorrules` / `CLAUDE.md`).
@@ -41,7 +41,9 @@ npx -y mindgate-mcp init
 
 ```bash
 # تنزيل ملف النموذج متعدد اللغات (~118 ميجابايت) محليًا عند الطلب
+npx -y mindgate-mcp download-model
 npx -y mindgate-mcp download-model --multilingual
+npx -y mindgate-mcp doctor
 
 # إعادة فهرسة الذكريات النشطة السابقة على البروفايل الجديد
 npx -y mindgate-mcp reindex
@@ -96,8 +98,9 @@ npm run init-config
 * **🔒 تعتيم الأسرار تلقائيًا قبل الكتابة:** أنماط المفاتيح المعروفة (OpenAI، GitHub، AWS، Slack، Google، JWT، مفاتيح PEM) تُستبدل بـ `[REDACTED:<kind>]` قبل لمس القرص. يمكنك تعطيلها بـ `MINDGATE_REDACT_SECRETS=false` (غير مستحسن).
 * **🔄 دورة حياة القرارات وضغط الجلسات:** إبطال القرارات القديمة (`supersedes`) أو وسمها كمهملة (`deprecate_memory`)، وتحديثها في مكانها (`update_memory`)، وضغط سلاسل الجلسات الطويلة (`compact_memories`) لتوفير الـ Tokens.
 * **📒 دفتر الافتراضات بمواعيد المراجعة (`Assumptions Ledger` — `v1.6.0`+):** تسجيل الافتراضات مع تحديد المالك (`owner`) وتاريخ المراجعة (`review_date` يفتَرض 30 يومًا) عبر `record_assumption`. أي افتراض تجاوز تاريخ مراجعته يُستبعد تلقائيًا من `recall_context` ويُعزل في قسم `assumptions_needing_review` حتى يؤكده المسؤول (`confirm_assumption`) أو يستبدله، كما تسرد `review_assumptions` الافتراضات المنتهية أو المستحقة خلال 7 أيام.
-* **🔍 بحث دلالي هجين وثنائي اللغة عربي ↔ إنجليزي (`v1.4.0`–`v1.6.1`):** يدمج BM25 مع تضمينات ONNX محلية (`all-MiniLM-L6-v2`، ~23 ميجابايت، 384 بُعدًا) وملف `multilingual` اختياري مع تطبيع النصوص العربية لاسترجاع القرارات الإنجليزية باستعلامات عربية أوفلاين، مع عزل متجهات كل نموذج وحد أدنى للتشابه ومنع تسريب البيانات الثنائية للـ JSON.
-* **🖥️ لوحة تحكم ويب محلية (`127.0.0.1:4242`):** واجهة بدون تبعيات خارجية (`mindgate-mcp ui`) تدعم الوضع الليلي والنهاري، والتبديل بين العربية (RTL) والإنجليزية (LTR)، والبحث الفوري، وتصدير JSON.
+* **🔍 بحث دلالي هجين وثنائي اللغة عربي ↔ إنجليزي (`v1.4.0`–`v1.7.0`):** يدمج BM25 مع تضمينات ONNX محلية تُحمَّل عند الطلب (`mindgate-mcp download-model` للنموذج الافتراضي أو `--multilingual` للبحث العربي ↔ الإنجليزي) مع حزمة `npx` خفيفة (~75 KB)، وعزل متجهات كل نموذج ومنع تسريب البيانات الثنائية للـ JSON.
+* **🩺 فحص التشخيص الشامل (`v1.7.0`):** أمر `mindgate-mcp doctor` (أو `--json`) يفحص حالة Node2Shell، وصحة قاعدة البيانات وصلاحياتها، وتوافر نماذج ONNX، وإعادة الفهرسة، والافتراضات المتأخرة، وخطاف Git بدون أي تعديل على الملفات.
+* **🖥️ لوحة تحكم ويب محلية (`127.0.0.1:4242`):** واجهة بدون تبعيات خارجية (`mindgate-mcp ui`) تدعم الوضع الليلي والنهاري، والتبديل بين RTL/LTR، وتعديل الذكريات، وتأكيد أو استبدال الافتراضات مباشرة، وتبويب **خريطة القرارات (Graph)**.
 * **🪝 محوّل خطاف Git:** تسجيل تلقائي لرسائل الـ Commit والملفات المعدلة عبر `mindgate-mcp git-hook install` دون تعطيل سير العمل.
 * **🛡️ حماية Node2Shell (CVE-2026-111497):** اتصال عبر `stdio` فقط (بدون منافذ شبكة)، وفحص إصدار Node/Bun، وقفل واجهة `node:zlib` Brotli قبل تحميل أي مكوّن آخر. التفاصيل في [SECURITY.md](./SECURITY.md).
 
@@ -113,7 +116,8 @@ mindgate-mcp ui --port 5050  # تحديد منفذ مخصص
 npm run ui                   # عند التشغيل من الكود المصدري
 ```
 
-* **إدارة بصرية للذكريات:** بحث فوري بتقنية FTS5 BM25 + ONNX، شارات الحالة (`نشط`، `مستبدل`، `مهمل`)، تنبيهات الافتراضات المنتهية، وفلترة حسب المشروع والتصنيف.
+* **إدارة بصرية للذكريات والافتراضات:** بحث فوري بتقنية FTS5 BM25 + ONNX، شارات الحالة (`نشط`، `مستبدل`، `مهمل`)، تعديل فوري للذكريات، أزرار **تأكيد (+30 يوم)** و**استبدال** للافتراضات، وفلترة حسب المشروع والتصنيف.
+* **خريطة القرارات التفاعلية (`Graph` — `v1.7.0`):** استعراض سلاسل استبدال القرارات (`supersedes`) وتنبيهات الافتراضات المنتهية بنقرة واحدة.
 * **دعم العربية والإنجليزية:** تبديل فوري بين العربية (RTL) والإنجليزية (LTR) مع الوضع الليلي والنهاري.
 * **الفتح التلقائي مع عملاء MCP:** أضف `--open-dashboard` (واختياريًا `--port 5050`) إلى `args` في إعدادات العميل.
 
@@ -251,7 +255,7 @@ flowchart TB
 
 ```bash
 npm run typecheck   # فحص الأنواع (TypeScript)
-npm test            # تشغيل 73 اختبارًا (SQLite + FTS5 + ONNX + الافتراضات)
+npm test            # تشغيل 94 اختبارًا (SQLite + FTS5 + ONNX + الافتراضات + لوحة التحكم + MCP E2E + doctor)
 npm run build       # تنظيف وبناء مجلد dist/
 ```
 

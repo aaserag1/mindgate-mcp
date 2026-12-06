@@ -11,7 +11,21 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { LocalEmbedder, cosineSimilarity, embedder, VECTOR_DIM, normalizeArabic } from "../src/embeddings/embedder.js";
+import {
+  LocalEmbedder,
+  cosineSimilarity,
+  embedder,
+  VECTOR_DIM,
+  normalizeArabic,
+  BUNDLED_MODEL_DIR,
+  DEFAULT_MODEL_DIR,
+  MULTILINGUAL_MODEL_DIR,
+  MODEL_DIR,
+  isDefaultAvailable,
+  downloadModel,
+  downloadMultilingualModel,
+  type EmbeddingProfile,
+} from "../src/embeddings/embedder.js";
 import { MindGateStore } from "../src/db/memoryStore.js";
 
 // Use a temp DB for isolation
@@ -373,6 +387,224 @@ describe("Semantic Safety — No BLOB Leak, Threshold Fallback & Profile Isolati
       assert.equal(mismatchHits.length, 0);
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("On-Demand Model Directories, Paths & Download Handling", () => {
+  it("resolves DEFAULT_MODEL_DIR, MULTILINGUAL_MODEL_DIR, and getProfileStorageDirs() properly", () => {
+    assert.equal(DEFAULT_MODEL_DIR, path.join(os.homedir(), ".mindgate", "models", "default"));
+    assert.equal(MULTILINGUAL_MODEL_DIR, path.join(os.homedir(), ".mindgate", "models", "multilingual"));
+    assert.equal(MODEL_DIR, BUNDLED_MODEL_DIR);
+
+    assert.deepEqual(LocalEmbedder.getProfileStorageDirs(), {
+      defaultUserDir: DEFAULT_MODEL_DIR,
+      bundledDir: BUNDLED_MODEL_DIR,
+      multilingualUserDir: MULTILINGUAL_MODEL_DIR,
+    });
+  });
+
+  it("keeps isDefaultAvailable(), LocalEmbedder.isDefaultAvailable(), and isBundledAvailable() aligned", () => {
+    const defaultAvail = isDefaultAvailable();
+    assert.equal(typeof defaultAvail, "boolean");
+    assert.equal(LocalEmbedder.isDefaultAvailable(), defaultAvail);
+    assert.equal(LocalEmbedder.isBundledAvailable(), defaultAvail);
+    assert.equal(LocalEmbedder.isAvailable("default"), defaultAvail);
+    assert.equal(LocalEmbedder.isAvailable("unknown" as EmbeddingProfile), false);
+  });
+
+  it("LocalEmbedder.getModelPaths resolves default and multilingual cleanly and rejects invalid profile", () => {
+    const defaultPaths = LocalEmbedder.getModelPaths("default");
+    const hasUserDefault =
+      fs.existsSync(path.join(DEFAULT_MODEL_DIR, "model.onnx")) &&
+      fs.existsSync(path.join(DEFAULT_MODEL_DIR, "tokenizer.json"));
+    const expectedDefaultDir = hasUserDefault ? DEFAULT_MODEL_DIR : BUNDLED_MODEL_DIR;
+
+    assert.equal(defaultPaths.modelPath, path.join(expectedDefaultDir, "model.onnx"));
+    assert.equal(defaultPaths.tokenizerPath, path.join(expectedDefaultDir, "tokenizer.json"));
+    assert.equal(defaultPaths.configPath, path.join(expectedDefaultDir, "tokenizer_config.json"));
+
+    const multiPaths = LocalEmbedder.getModelPaths("multilingual");
+    assert.equal(multiPaths.modelPath, path.join(MULTILINGUAL_MODEL_DIR, "model.onnx"));
+    assert.equal(multiPaths.tokenizerPath, path.join(MULTILINGUAL_MODEL_DIR, "tokenizer.json"));
+    assert.equal(multiPaths.configPath, path.join(MULTILINGUAL_MODEL_DIR, "tokenizer_config.json"));
+
+    assert.throws(
+      () => LocalEmbedder.getModelPaths("invalid" as EmbeddingProfile),
+      /Unsupported embedding profile/
+    );
+  });
+
+  it("downloadModel rejects unsupported profile safely without network calls", async () => {
+    let fetchCalled = false;
+    const guardFetch = (async () => {
+      fetchCalled = true;
+      return new Response("ok");
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => downloadModel("invalid" as EmbeddingProfile, undefined, { fetchFn: guardFetch }),
+      /Unsupported embedding profile/
+    );
+    await assert.rejects(
+      () => downloadModel("__proto__" as EmbeddingProfile, undefined, { fetchFn: guardFetch }),
+      /Unsupported embedding profile/
+    );
+    assert.equal(fetchCalled, false);
+  });
+
+  it("downloadModel rejects HTTP error responses cleanly without leaving temp files", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindgate-dl-http-"));
+    try {
+      const seenUrls: string[] = [];
+      const seenHeaders: Array<Record<string, string>> = [];
+      await assert.rejects(
+        () =>
+          downloadModel("default", undefined, {
+            targetDir: tmpDir,
+            fetchFn: (async (input, init) => {
+              seenUrls.push(String(input));
+              seenHeaders.push((init?.headers ?? {}) as Record<string, string>);
+              return new Response("Not Found", { status: 404 });
+            }) as typeof fetch,
+          }),
+        /HTTP 404/
+      );
+      assert.equal(
+        seenUrls[0],
+        "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/tokenizer_config.json"
+      );
+      assert.equal(seenHeaders[0]["Accept-Encoding"], "identity");
+      assert.deepEqual(fs.readdirSync(tmpDir), []);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("downloadModel rejects empty or null HTTP response bodies and cleans up temp files", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindgate-dl-empty-"));
+    try {
+      await assert.rejects(
+        () =>
+          downloadModel("default", undefined, {
+            targetDir: tmpDir,
+            fetchFn: (async () =>
+              new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.close();
+                  },
+                }),
+                { status: 200 }
+              )) as typeof fetch,
+          }),
+        /appears truncated \(0 bytes < expected 100\)/
+      );
+      assert.deepEqual(fs.readdirSync(tmpDir), []);
+
+      await assert.rejects(
+        () =>
+          downloadModel("default", undefined, {
+            targetDir: tmpDir,
+            fetchFn: (async () => ({ ok: true, status: 200, body: null }) as unknown as Response) as typeof fetch,
+          }),
+        /HTTP 200/
+      );
+      assert.deepEqual(fs.readdirSync(tmpDir), []);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("downloadModel uses profile-specific URLs and minBytes thresholds for default vs multilingual", async () => {
+    const tmpDirDefault = fs.mkdtempSync(path.join(os.tmpdir(), "mindgate-dl-def-"));
+    const tmpDirMulti = fs.mkdtempSync(path.join(os.tmpdir(), "mindgate-dl-multi-"));
+    try {
+      for (const dir of [tmpDirDefault, tmpDirMulti]) {
+        fs.writeFileSync(path.join(dir, "tokenizer_config.json"), "x".repeat(120));
+        fs.writeFileSync(path.join(dir, "tokenizer.json"), "y".repeat(100_050));
+      }
+
+      const defaultUrls: string[] = [];
+      await assert.rejects(
+        () =>
+          downloadModel("default", undefined, {
+            targetDir: tmpDirDefault,
+            fetchFn: (async (input) => {
+              defaultUrls.push(String(input));
+              return new Response("tiny-model-bytes", { status: 200 });
+            }) as typeof fetch,
+          }),
+        /model\.onnx appears truncated \(\d+ bytes < expected 10000000\)/
+      );
+      assert.deepEqual(defaultUrls, [
+        "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx",
+      ]);
+      assert.equal(fs.existsSync(path.join(tmpDirDefault, "model.onnx")), false);
+      assert.deepEqual(
+        fs.readdirSync(tmpDirDefault).filter((f) => f.includes(".tmp-")),
+        []
+      );
+
+      const multiUrls: string[] = [];
+      await assert.rejects(
+        () =>
+          downloadModel("multilingual", undefined, {
+            targetDir: tmpDirMulti,
+            fetchFn: (async (input) => {
+              multiUrls.push(String(input));
+              return new Response("tiny-model-bytes", { status: 200 });
+            }) as typeof fetch,
+          }),
+        /model\.onnx appears truncated \(\d+ bytes < expected 50000000\)/
+      );
+      assert.deepEqual(multiUrls, [
+        "https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2/resolve/main/onnx/model_quantized.onnx",
+      ]);
+      assert.equal(fs.existsSync(path.join(tmpDirMulti, "model.onnx")), false);
+      assert.deepEqual(
+        fs.readdirSync(tmpDirMulti).filter((f) => f.includes(".tmp-")),
+        []
+      );
+    } finally {
+      fs.rmSync(tmpDirDefault, { recursive: true, force: true });
+      fs.rmSync(tmpDirMulti, { recursive: true, force: true });
+    }
+  });
+
+  it("downloadModel saves downloaded files atomically and skips already-valid files", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindgate-dl-ok-"));
+    const originalFetch = globalThis.fetch;
+    try {
+      // Pre-create valid-sized sparse files for tokenizer.json and model.onnx to avoid large allocations
+      const tokFd = fs.openSync(path.join(tmpDir, "tokenizer.json"), "w");
+      fs.ftruncateSync(tokFd, 100_000);
+      fs.closeSync(tokFd);
+
+      const onnxFd = fs.openSync(path.join(tmpDir, "model.onnx"), "w");
+      fs.ftruncateSync(onnxFd, 10_000_000);
+      fs.closeSync(onnxFd);
+
+      const progress: string[] = [];
+      let fetchCount = 0;
+      const payload = JSON.stringify({ model_max_length: 128, do_lower_case: true, pad: "x".repeat(80) });
+
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        fetchCount++;
+        assert.equal((init?.headers as Record<string, string>)?.["Accept-Encoding"], "identity");
+        return new Response(payload, { status: 200 });
+      }) as typeof fetch;
+
+      await downloadModel("default", (msg) => progress.push(msg), { targetDir: tmpDir });
+      assert.equal(fetchCount, 1);
+      assert.equal(fs.readFileSync(path.join(tmpDir, "tokenizer_config.json"), "utf8"), payload);
+      assert.ok(progress.some((m) => m.includes("Successfully saved: tokenizer_config.json")));
+      assert.ok(progress.some((m) => m.includes("Already downloaded: tokenizer.json")));
+      assert.ok(progress.some((m) => m.includes("Already downloaded: model.onnx")));
+      assert.equal(typeof downloadMultilingualModel, "function");
+    } finally {
+      globalThis.fetch = originalFetch;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

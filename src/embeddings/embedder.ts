@@ -2,7 +2,8 @@
  * MindGate Local Embedder — Zero-network semantic embeddings (v1.6.1)
  *
  * Supports dual profiles:
- * 1. Default (bundled): all-MiniLM-L6-v2 (INT8 ONNX, ~23 MB, 384-dim)
+ * 1. Default: all-MiniLM-L6-v2 (INT8 ONNX, ~23 MB, 384-dim)
+ *    Loaded from ~/.mindgate/models/default (on-demand) or bundled model directory
  * 2. Multilingual: paraphrase-multilingual-MiniLM-L12-v2 (INT8 ONNX, ~118 MB, 384-dim)
  *    Downloaded on-demand via `mindgate-mcp download-model --multilingual`
  *
@@ -19,6 +20,7 @@ import { Tokenizer } from "@huggingface/tokenizers";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const BUNDLED_MODEL_DIR = path.join(__dirname, "model");
+export const DEFAULT_MODEL_DIR = path.join(os.homedir(), ".mindgate", "models", "default");
 export const MULTILINGUAL_MODEL_DIR = path.join(os.homedir(), ".mindgate", "models", "multilingual");
 
 // Backward compatibility export
@@ -121,15 +123,26 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
 
 export type EmbeddingProfile = "default" | "multilingual";
 
-function resolveProfileDirectory(profile: EmbeddingProfile): string {
-  return profile === "multilingual" ? MULTILINGUAL_MODEL_DIR : BUNDLED_MODEL_DIR;
-}
-
 function isProfileDirReady(dir: string): boolean {
   return (
     fs.existsSync(path.join(dir, "model.onnx")) &&
     fs.existsSync(path.join(dir, "tokenizer.json"))
   );
+}
+
+/**
+ * Returns true if the default profile model files exist in either
+ * the user download directory (~/.mindgate/models/default) or the bundled directory.
+ */
+export function isDefaultAvailable(): boolean {
+  return isProfileDirReady(DEFAULT_MODEL_DIR) || isProfileDirReady(BUNDLED_MODEL_DIR);
+}
+
+function resolveProfileDirectory(profile: EmbeddingProfile): string {
+  if (profile === "multilingual") {
+    return MULTILINGUAL_MODEL_DIR;
+  }
+  return isProfileDirReady(DEFAULT_MODEL_DIR) ? DEFAULT_MODEL_DIR : BUNDLED_MODEL_DIR;
 }
 
 export class LocalEmbedder {
@@ -163,7 +176,7 @@ export class LocalEmbedder {
       .toLowerCase();
 
     if (forced === "default" || forced === "bundled" || forced === "en") {
-      if (LocalEmbedder.isBundledAvailable()) return "default";
+      if (LocalEmbedder.isDefaultAvailable()) return "default";
       if (LocalEmbedder.isMultilingualAvailable()) return "multilingual";
       return "default";
     }
@@ -177,9 +190,14 @@ export class LocalEmbedder {
     return "default";
   }
 
-  /** Returns true if the bundled model files exist on disk */
+  /** Returns true if the default model files exist in DEFAULT_MODEL_DIR or BUNDLED_MODEL_DIR */
+  static isDefaultAvailable(): boolean {
+    return isDefaultAvailable();
+  }
+
+  /** Returns true if the default/bundled model files exist on disk */
   static isBundledAvailable(): boolean {
-    return isProfileDirReady(BUNDLED_MODEL_DIR);
+    return isDefaultAvailable();
   }
 
   /** Returns true if the multilingual model files exist on disk */
@@ -189,14 +207,36 @@ export class LocalEmbedder {
 
   /** Returns true if any embedding model (or a requested profile) is available */
   static isAvailable(profile?: EmbeddingProfile): boolean {
-    if (profile) {
-      return isProfileDirReady(resolveProfileDirectory(profile));
+    if (profile === "default") {
+      return LocalEmbedder.isDefaultAvailable();
     }
-    return LocalEmbedder.isMultilingualAvailable() || LocalEmbedder.isBundledAvailable();
+    if (profile === "multilingual") {
+      return LocalEmbedder.isMultilingualAvailable();
+    }
+    if (profile) {
+      return false;
+    }
+    return LocalEmbedder.isMultilingualAvailable() || LocalEmbedder.isDefaultAvailable();
+  }
+
+  /** Returns the storage directories inspected for embedding profiles */
+  static getProfileStorageDirs(): {
+    defaultUserDir: string;
+    bundledDir: string;
+    multilingualUserDir: string;
+  } {
+    return {
+      defaultUserDir: DEFAULT_MODEL_DIR,
+      bundledDir: BUNDLED_MODEL_DIR,
+      multilingualUserDir: MULTILINGUAL_MODEL_DIR,
+    };
   }
 
   /** Get model file paths for a given profile */
   static getModelPaths(profile: EmbeddingProfile): { modelPath: string; tokenizerPath: string; configPath?: string } {
+    if (profile !== "default" && profile !== "multilingual") {
+      throw new Error(`Unsupported embedding profile: ${String(profile)}`);
+    }
     const dir = resolveProfileDirectory(profile);
     return {
       modelPath: path.join(dir, "model.onnx"),
@@ -316,36 +356,73 @@ export class LocalEmbedder {
   }
 }
 
-/**
- * Downloads the high-accuracy multilingual model (paraphrase-multilingual-MiniLM-L12-v2, INT8)
- * for cross-lingual (Arabic <-> English) semantic retrieval.
- * Stored locally in ~/.mindgate/models/multilingual/ via atomic temp-file writes.
- */
-export async function downloadMultilingualModel(
-  onProgress?: (msg: string) => void
+interface ModelFileSpec {
+  name: string;
+  url: string;
+  minBytes: number;
+}
+
+interface ModelProfileDownloadConfig {
+  dir: string;
+  files: readonly ModelFileSpec[];
+}
+
+export interface DownloadModelOptions {
+  /** Override target download directory (defaults to profile directory). */
+  targetDir?: string;
+  /** Override fetch implementation (defaults to globalThis.fetch). */
+  fetchFn?: typeof fetch;
+}
+
+function buildProfileDownloadConfig(
+  dir: string,
+  baseUrl: string,
+  modelMinBytes: number
+): ModelProfileDownloadConfig {
+  return {
+    dir,
+    files: [
+      { name: "tokenizer_config.json", url: `${baseUrl}/tokenizer_config.json`, minBytes: 100 },
+      { name: "tokenizer.json", url: `${baseUrl}/tokenizer.json`, minBytes: 100_000 },
+      { name: "model.onnx", url: `${baseUrl}/onnx/model_quantized.onnx`, minBytes: modelMinBytes },
+    ],
+  };
+}
+
+const MODEL_DOWNLOAD_CONFIGS: Record<EmbeddingProfile, ModelProfileDownloadConfig> = {
+  default: buildProfileDownloadConfig(
+    DEFAULT_MODEL_DIR,
+    "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main",
+    10_000_000
+  ),
+  multilingual: buildProfileDownloadConfig(
+    MULTILINGUAL_MODEL_DIR,
+    "https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2/resolve/main",
+    50_000_000
+  ),
+};
+
+async function downloadModelFiles(
+  files: readonly ModelFileSpec[],
+  targetDir: string,
+  onProgress?: (msg: string) => void,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<void> {
   const { pipeline } = await import("node:stream/promises");
   const { Readable } = await import("node:stream");
 
-  if (!fs.existsSync(MULTILINGUAL_MODEL_DIR)) {
-    fs.mkdirSync(MULTILINGUAL_MODEL_DIR, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   }
 
-  const BASE_URL = "https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2/resolve/main";
-  const files = [
-    { name: "tokenizer_config.json", url: `${BASE_URL}/tokenizer_config.json`, minBytes: 100 },
-    { name: "tokenizer.json", url: `${BASE_URL}/tokenizer.json`, minBytes: 100_000 },
-    { name: "model.onnx", url: `${BASE_URL}/onnx/model_quantized.onnx`, minBytes: 50_000_000 },
-  ];
-
   for (const file of files) {
-    const dest = path.join(MULTILINGUAL_MODEL_DIR, file.name);
+    const dest = path.join(targetDir, file.name);
     if (fs.existsSync(dest) && fs.statSync(dest).size >= file.minBytes) {
       onProgress?.(`[MindGate] Already downloaded: ${file.name}`);
       continue;
     }
     onProgress?.(`[MindGate] Downloading ${file.name}...`);
-    const res = await fetch(file.url, {
+    const res = await fetchFn(file.url, {
       headers: { "Accept-Encoding": "identity" },
     });
     if (!res.ok || !res.body) {
@@ -373,6 +450,34 @@ export async function downloadMultilingualModel(
       throw err;
     }
   }
+}
+
+/**
+ * Downloads the ONNX model and tokenizer files for the requested profile
+ * (`"default"` or `"multilingual"`) via atomic temp-file writes.
+ */
+export async function downloadModel(
+  profile: EmbeddingProfile,
+  onProgress?: (msg: string) => void,
+  options?: DownloadModelOptions
+): Promise<void> {
+  if (!Object.hasOwn(MODEL_DOWNLOAD_CONFIGS, profile)) {
+    throw new Error(`Unsupported embedding profile: ${String(profile)}`);
+  }
+  const config = MODEL_DOWNLOAD_CONFIGS[profile];
+  const targetDir = options?.targetDir ?? config.dir;
+  await downloadModelFiles(config.files, targetDir, onProgress, options?.fetchFn);
+}
+
+/**
+ * Downloads the high-accuracy multilingual model (paraphrase-multilingual-MiniLM-L12-v2, INT8)
+ * for cross-lingual (Arabic <-> English) semantic retrieval.
+ * Stored locally in ~/.mindgate/models/multilingual/ via atomic temp-file writes.
+ */
+export async function downloadMultilingualModel(
+  onProgress?: (msg: string) => void
+): Promise<void> {
+  return downloadModel("multilingual", onProgress);
 }
 
 export interface EmbeddingTarget {
