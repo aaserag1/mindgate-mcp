@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * MindGate (بوابة العقل) v1.6.0 — Model Context Protocol (MCP) Server
+ * MindGate (بوابة العقل) v1.6.1 — Model Context Protocol (MCP) Server
  *
  * A unified, local-first memory & context gateway for Antigravity, OpenCode,
  * Codex, Cursor, and Claude. Mitigates Node2Shell (CVE-2026-111497).
@@ -32,7 +32,12 @@ import {
   uninstallGitHook,
   captureCommitHandoff,
 } from "./gitHook.js";
-import { embedder, LocalEmbedder } from "./embeddings/embedder.js";
+import {
+  embedder,
+  LocalEmbedder,
+  formatMemoryForEmbedding,
+  scheduleMemoryEmbedding,
+} from "./embeddings/embedder.js";
 import {
   LIMITS,
   ToolInputError,
@@ -65,7 +70,7 @@ function printInitGuide(): void {
   const scriptPath = path.resolve(__filename).replace(/\\/g, "/");
   console.log(`
 =======================================================================
-🧠 MindGate v1.6.0 (بوابة العقل) — Configuration Generator
+🧠 MindGate v1.6.1 (بوابة العقل) — Configuration Generator
 🛡️ Security Status: ${securityStatus.advisory}
 =======================================================================
 
@@ -193,12 +198,13 @@ Press Ctrl+C to stop the dashboard.
       await downloadMultilingualModel((msg) => console.log(msg));
       console.log(`[MindGate] ✅ Multilingual model ready in: ${MULTILINGUAL_MODEL_DIR}`);
       console.log("[MindGate] Cross-lingual search (Arabic <-> English) is now active!");
+      console.log("[MindGate] Run `mindgate-mcp reindex` to re-embed existing memories with the multilingual profile.");
     } catch (err) {
       console.error("[MindGate] Download failed:", err);
       process.exit(1);
     }
   } else {
-    const { BUNDLED_MODEL_DIR, LocalEmbedder } = await import("./embeddings/embedder.js");
+    const { BUNDLED_MODEL_DIR } = await import("./embeddings/embedder.js");
     console.log(`[MindGate] Bundled model directory: ${BUNDLED_MODEL_DIR}`);
     console.log(`[MindGate] Active profile: ${LocalEmbedder.getActiveProfile()}`);
     if (LocalEmbedder.isAvailable()) {
@@ -208,6 +214,37 @@ Press Ctrl+C to stop the dashboard.
     } else {
       console.log("[MindGate] ❌ Model files missing. Reinstall: npm install -g mindgate-mcp");
     }
+  }
+  process.exit(0);
+} else if (process.argv.includes("reindex")) {
+  const wsIndex = process.argv.indexOf("--workspace");
+  const workspaceFilter = wsIndex !== -1 ? process.argv[wsIndex + 1] : undefined;
+  const forceReindex = process.argv.includes("--force");
+  if (!LocalEmbedder.isAvailable()) {
+    console.error("[MindGate] ❌ No embedding model files available on disk.");
+    process.exit(1);
+  }
+  const store = new MindGateStore();
+  try {
+    await embedder.init();
+    const profile = embedder.getProfile();
+    const rows = store.getMemoriesNeedingEmbedding({
+      profile,
+      workspace: workspaceFilter,
+      force: forceReindex,
+    });
+    console.log(`[MindGate] Reindexing ${rows.length} active memory record(s) under profile "${profile}"...`);
+    let updated = 0;
+    for (const row of rows) {
+      const vec = await embedder.embed(formatMemoryForEmbedding(row));
+      if (vec) {
+        store.setEmbedding(row.id, vec, profile);
+        updated++;
+      }
+    }
+    console.log(`[MindGate] ✅ Reindexed ${updated}/${rows.length} memories for profile "${profile}".`);
+  } finally {
+    store.close();
   }
   process.exit(0);
 } else {
@@ -224,7 +261,7 @@ async function runMcpServer(): Promise<void> {
   const server = new Server(
     {
       name: "mindgate-mcp",
-      version: "1.6.0",
+      version: "1.6.1",
     },
     {
       capabilities: {
@@ -353,7 +390,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "recall_context",
         description:
-          "Search MindGate (بوابة العقل) using FTS5 BM25 full-text ranking for relevant project decisions, latest cross-agent session handoff, and developer preferences.",
+          "Search MindGate (بوابة العقل) using FTS5 BM25 full-text ranking merged with local offline ONNX semantic search (supports Arabic <-> English cross-lingual retrieval when the multilingual profile is active), returning active memories, latest cross-agent session handoff, developer preferences, and overdue assumptions needing review.",
         inputSchema: {
           type: "object",
           properties: {
@@ -722,12 +759,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         supersedes: optionalPositiveIntArray(args.supersedes, "supersedes"),
       });
       // Async embedding — best-effort, non-blocking
-      if (LocalEmbedder.isAvailable()) {
-        const embedText = `${record.title} ${record.content}`;
-        embedder.embed(embedText).then((vec) => {
-          if (vec) store.setEmbedding(record.id, vec);
-        }).catch(() => { /* graceful degradation */ });
-      }
+      scheduleMemoryEmbedding(store, record);
       return {
         content: [
           {
@@ -764,11 +796,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         supersedes: optionalPositiveIntArray(args.supersedes, "supersedes"),
       });
       // Async re-embedding after update — best-effort, non-blocking
-      if (result && LocalEmbedder.isAvailable()) {
-        const embedText = `${result.record.title} ${result.record.content}`;
-        embedder.embed(embedText).then((vec) => {
-          if (vec) store.setEmbedding(result.record.id, vec);
-        }).catch(() => { /* graceful degradation */ });
+      if (result) {
+        scheduleMemoryEmbedding(store, result.record);
       }
       return {
         content: [
@@ -797,7 +826,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     case "recall_context": {
       const queryText = optionalString(args.query, "query", LIMITS.queryMax) ?? "";
-      // Semantic embedding: async embed the query, then pass vector to store
+      // Semantic embedding: async embed the query, then pass vector + profile to store
       let semanticVector: Float32Array | undefined;
       if (queryText.length > 0 && LocalEmbedder.isAvailable()) {
         try {
@@ -815,6 +844,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           optionalBoolean(args.include_global, "include_global") ?? true,
         status: optionalRecallStatus(args.status),
         semanticVector,
+        semanticProfile: semanticVector ? embedder.getProfile() : undefined,
       });
       return {
         content: [
@@ -1040,12 +1070,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         reviewDate: optionalReviewDate(args.review_date),
       });
       // Async embedding — best-effort, non-blocking
-      if (LocalEmbedder.isAvailable()) {
-        const embedText = `${record.title} ${record.content}`;
-        embedder.embed(embedText).then((vec) => {
-          if (vec) store.setEmbedding(record.id, vec);
-        }).catch(() => { /* graceful degradation */ });
-      }
+      scheduleMemoryEmbedding(store, record);
       return {
         content: [
           {
@@ -1108,6 +1133,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         owner: optionalString(args.owner, "owner", LIMITS.ownerMax),
         sourceAgent: optionalString(args.source_agent, "source_agent", LIMITS.sourceAgentMax),
       });
+      if (result && result.action === "replaced") {
+        scheduleMemoryEmbedding(store, result.record);
+      }
       return {
         content: [
           {

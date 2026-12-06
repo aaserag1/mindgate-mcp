@@ -1,11 +1,11 @@
 /**
- * MindGate Local-First SQLite + FTS5 Storage Engine (v1.6.0)
+ * MindGate Local-First SQLite + FTS5 Storage Engine (v1.6.1)
  *
  * Provides zero-cost, 100% offline persistent context, full-text BM25 search,
- * semantic vector search (all-MiniLM-L6-v2 via ONNX, optional), hybrid ranking,
- * decision superseding, memory compaction, in-place updates, workspace rules
- * generation (AGENTS.md / .cursorrules), cross-agent session handoffs, and
- * global developer preferences.
+ * semantic vector search (all-MiniLM-L6-v2 / multilingual via ONNX, optional),
+ * hybrid ranking, assumptions ledger, decision superseding, memory compaction,
+ * in-place updates, workspace rules generation (AGENTS.md / .cursorrules),
+ * cross-agent session handoffs, and global developer preferences.
  *
  * Secret handling: well-known token patterns are redacted before anything is
  * written to disk (see ../security/secretRedactor.ts).
@@ -18,7 +18,48 @@ import path from "node:path";
 
 import { redactSecrets } from "../security/secretRedactor.js";
 import { RULES_SENTINEL } from "../rulesSync.js";
-import { LocalEmbedder, cosineSimilarity, VECTOR_DIM } from "../embeddings/embedder.js";
+import {
+  LocalEmbedder,
+  cosineSimilarity,
+  VECTOR_DIM,
+  DEFAULT_SEMANTIC_THRESHOLD,
+  type EmbeddingProfile,
+} from "../embeddings/embedder.js";
+
+/** Explicit public memory columns (never select raw binary `embedding` BLOBs into JSON). */
+const MEMORY_COLUMNS_LIST = [
+  "id",
+  "workspace",
+  "category",
+  "title",
+  "content",
+  "tags",
+  "source_agent",
+  "status",
+  "supersedes",
+  "superseded_by",
+  "review_date",
+  "owner",
+  "created_at",
+  "updated_at",
+] as const;
+
+const MEMORY_COLUMNS = MEMORY_COLUMNS_LIST.join(", ");
+const MEMORY_COLUMNS_M = MEMORY_COLUMNS_LIST.map((c) => `m.${c}`).join(", ");
+
+function overdueAssumptionSql(tableAlias?: string): string {
+  const prefix = tableAlias ? `${tableAlias}.` : "";
+  return `(${prefix}category = 'assumption' AND ${prefix}status = 'active' AND ${prefix}review_date IS NOT NULL AND ${prefix}review_date <= ?)`;
+}
+
+function isOverdueAssumptionRecord(m: MemoryRecord, today: string): boolean {
+  return (
+    m.category === "assumption" &&
+    m.status === "active" &&
+    m.review_date !== null &&
+    m.review_date <= today
+  );
+}
 
 export type MemoryCategory =
   | "architecture"
@@ -127,6 +168,17 @@ export class MindGateStore {
     this.initializeSchema();
   }
 
+  /** Close the underlying SQLite database handle cleanly. */
+  public close(): void {
+    this.db.close();
+  }
+
+  private getMemoryById(id: number): MemoryRecord | undefined {
+    return this.db
+      .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE id = ?`)
+      .get(id) as MemoryRecord | undefined;
+  }
+
   private initializeSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS memories (
@@ -140,6 +192,8 @@ export class MindGateStore {
         status TEXT NOT NULL DEFAULT 'active',
         supersedes TEXT NOT NULL DEFAULT '',
         superseded_by INTEGER DEFAULT NULL,
+        embedding BLOB DEFAULT NULL,
+        embedding_profile TEXT DEFAULT NULL,
         review_date TEXT DEFAULT NULL,
         owner TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -211,6 +265,10 @@ export class MindGateStore {
     if (!columnNames.has("embedding")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN embedding BLOB DEFAULT NULL");
     }
+    // v1.6.1: track which embedding profile generated the stored vector
+    if (!columnNames.has("embedding_profile")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN embedding_profile TEXT DEFAULT NULL");
+    }
     // v1.6.0: assumptions ledger — dated, owned records with review expiry
     if (!columnNames.has("review_date")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN review_date TEXT DEFAULT NULL");
@@ -234,19 +292,47 @@ export class MindGateStore {
   }
 
   /**
-   * Persist a semantic embedding vector for a memory row.
-   * Called asynchronously after rememberDecision / updateMemory.
+   * Persist a semantic embedding vector (and profile tag) for a memory row.
+   * Called asynchronously after rememberDecision / recordAssumption / confirmAssumption / updateMemory.
    */
-  public setEmbedding(memoryId: number, vector: Float32Array): void {
+  public setEmbedding(
+    memoryId: number,
+    vector: Float32Array,
+    profile: EmbeddingProfile = LocalEmbedder.getActiveProfile()
+  ): void {
     this.db
-      .prepare("UPDATE memories SET embedding = ? WHERE id = ?")
-      .run(LocalEmbedder.serialize(vector), memoryId);
+      .prepare("UPDATE memories SET embedding = ?, embedding_profile = ? WHERE id = ?")
+      .run(LocalEmbedder.serialize(vector), profile, memoryId);
   }
 
   /**
-   * Hybrid semantic search: scores all memories that have an embedding
-   * via cosine similarity, then merges with BM25 FTS results.
-   * Returns up to `limit` memory records ranked by combined score.
+   * Return active memory rows whose embeddings are missing or belong to a different
+   * embedding profile so `mindgate-mcp reindex` can upgrade them cleanly.
+   */
+  public getMemoriesNeedingEmbedding(params: {
+    profile: EmbeddingProfile;
+    workspace?: string;
+    force?: boolean;
+  }): Array<{ id: number; title: string; content: string; tags: string }> {
+    const conditions = ["status = 'active'"];
+    const args: unknown[] = [];
+    if (!params.force) {
+      conditions.push("(embedding IS NULL OR embedding_profile IS NULL OR embedding_profile != ?)");
+      args.push(params.profile);
+    }
+    if (params.workspace) {
+      conditions.push("workspace = ?");
+      args.push(params.workspace);
+    }
+    return this.db
+      .prepare(`SELECT id, title, content, tags FROM memories WHERE ${conditions.join(" AND ")} ORDER BY id ASC`)
+      .all(...args) as Array<{ id: number; title: string; content: string; tags: string }>;
+  }
+
+  /**
+   * Hybrid semantic search: scores memories that have compatible embeddings
+   * via cosine similarity, discarding matches below `minScore`.
+   * Returns up to `limit` memory records ranked by cosine similarity.
    */
   public hybridSearch(params: {
     queryVector: Float32Array;
@@ -256,49 +342,59 @@ export class MindGateStore {
     category?: string;
     targetStatus: string | null;
     limit: number;
+    profile?: EmbeddingProfile;
+    minScore?: number;
   }): MemoryRecord[] {
     const { queryVector, workspaces, category, targetStatus, limit } = params;
+    const profile = params.profile ?? LocalEmbedder.getActiveProfile();
+    const minScore = params.minScore ?? DEFAULT_SEMANTIC_THRESHOLD;
     const wsPlaceholders = workspaces.map(() => "?").join(", ");
 
-    // 1. Load all memories that have an embedding (within workspace + status)
+    // Only compare vectors produced by the same embedding space.
+    // Legacy rows written before v1.6.1 (embedding_profile IS NULL) remain eligible
+    // under the default all-MiniLM-L6-v2 profile, never silently under multilingual.
+    const profilePredicate =
+      profile === "default"
+        ? "(embedding_profile = ? OR embedding_profile IS NULL)"
+        : "embedding_profile = ?";
+
     const sql = `
       SELECT id, embedding FROM memories
       WHERE workspace IN (${wsPlaceholders})
         AND embedding IS NOT NULL
+        AND ${profilePredicate}
         ${category ? "AND category = ?" : ""}
         ${targetStatus ? "AND status = ?" : ""}
     `;
-    const bindArgs: unknown[] = [...workspaces];
+    const bindArgs: unknown[] = [...workspaces, profile];
     if (category) bindArgs.push(category);
     if (targetStatus) bindArgs.push(targetStatus);
 
     const rows = this.db.prepare(sql).all(...bindArgs) as Array<{ id: number; embedding: Buffer }>;
 
-    // 2. Score each by cosine similarity
     const scored: Array<{ id: number; score: number }> = [];
     for (const row of rows) {
       try {
         const vec = LocalEmbedder.deserialize(row.embedding);
         if (vec.length !== VECTOR_DIM) continue;
         const score = cosineSimilarity(queryVector, vec);
-        scored.push({ id: row.id, score });
+        if (score >= minScore) {
+          scored.push({ id: row.id, score });
+        }
       } catch {
         // malformed BLOB — skip
       }
     }
 
-    // 3. Take top-N by cosine score
     scored.sort((a, b) => b.score - a.score);
     const topIds = scored.slice(0, limit * 2).map((s) => s.id);
     if (topIds.length === 0) return [];
 
-    // 4. Fetch full records for top IDs, preserving cosine rank order
     const idPlaceholders = topIds.map(() => "?").join(", ");
     const full = this.db
-      .prepare(`SELECT * FROM memories WHERE id IN (${idPlaceholders})`)
+      .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE id IN (${idPlaceholders})`)
       .all(...topIds) as MemoryRecord[];
 
-    // Sort by original cosine rank
     const scoreMap = new Map(scored.map((s) => [s.id, s.score]));
     full.sort((a, b) => (scoreMap.get(b.id) ?? 0) - (scoreMap.get(a.id) ?? 0));
 
@@ -350,9 +446,7 @@ export class MindGateStore {
       }
     }
 
-    const record = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(newId) as MemoryRecord;
+    const record = this.getMemoryById(newId) as MemoryRecord;
     return { record, redactions };
   }
 
@@ -394,9 +488,7 @@ export class MindGateStore {
     const info = stmt.run(workspace, title, content, tags, sourceAgent, reviewDate, owner);
     const newId = Number(info.lastInsertRowid);
 
-    const record = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(newId) as MemoryRecord;
+    const record = this.getMemoryById(newId) as MemoryRecord;
     return { record, redactions, defaulted_review_date: defaulted };
   }
 
@@ -427,7 +519,7 @@ export class MindGateStore {
     const overdueRows = this.db
       .prepare(
         `
-      SELECT * FROM memories
+      SELECT ${MEMORY_COLUMNS} FROM memories
       WHERE workspace IN (${wsPlaceholders})
         AND category = 'assumption'
         AND status = 'active'
@@ -441,7 +533,7 @@ export class MindGateStore {
     const dueSoonRows = this.db
       .prepare(
         `
-      SELECT * FROM memories
+      SELECT ${MEMORY_COLUMNS} FROM memories
       WHERE workspace IN (${wsPlaceholders})
         AND category = 'assumption'
         AND status = 'active'
@@ -484,9 +576,7 @@ export class MindGateStore {
     owner?: string;
     sourceAgent?: string;
   }): { record: MemoryRecord; redactions: number; action: "confirmed" | "replaced" } | null {
-    const existing = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(params.id) as MemoryRecord | undefined;
+    const existing = this.getMemoryById(params.id);
     if (!existing || existing.category !== "assumption") {
       return null;
     }
@@ -502,9 +592,7 @@ export class MindGateStore {
            WHERE id = ?`
         )
         .run(newReviewDate, params.id);
-      const record = this.db
-        .prepare("SELECT * FROM memories WHERE id = ?")
-        .get(params.id) as MemoryRecord;
+      const record = this.getMemoryById(params.id) as MemoryRecord;
       return { record, redactions: 0, action: "confirmed" };
     }
 
@@ -539,9 +627,7 @@ export class MindGateStore {
       )
       .run(newId, params.id);
 
-    const record = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(newId) as MemoryRecord;
+    const record = this.getMemoryById(newId) as MemoryRecord;
     return { record, redactions, action: "replaced" };
   }
 
@@ -557,9 +643,7 @@ export class MindGateStore {
     supersedes?: number[];
     superseded_by?: number | null;
   }): { record: MemoryRecord; redactions: number } | null {
-    const existing = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(params.id) as MemoryRecord | undefined;
+    const existing = this.getMemoryById(params.id);
 
     if (!existing) {
       return null;
@@ -623,9 +707,7 @@ export class MindGateStore {
         params.id
       );
 
-    const record = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(params.id) as MemoryRecord;
+    const record = this.getMemoryById(params.id) as MemoryRecord;
     return { record, redactions };
   }
 
@@ -637,6 +719,8 @@ export class MindGateStore {
     includeGlobal?: boolean;
     status?: MemoryStatus | "all";
     semanticVector?: Float32Array; // injected by index.ts after async embed()
+    semanticProfile?: EmbeddingProfile;
+    semanticMinScore?: number;
   }): {
     memories: MemoryRecord[];
     latestSession: SessionRecord | null;
@@ -663,15 +747,29 @@ export class MindGateStore {
     const wsPlaceholders = workspaces.map(() => "?").join(", ");
 
     const targetStatus = params.status === "all" ? null : (params.status || "active");
+    const today = todayIso();
 
     const queryText = (params.query || "").trim();
     let memories: MemoryRecord[] = [];
+    const overdueMap = new Map<number, MemoryRecord>();
     let searchMatched = false;
     let usedFallback = false;
     let usedSemantic = false;
 
+    const collectOverdue = (records: MemoryRecord[]) => {
+      for (const m of records) {
+        if (isOverdueAssumptionRecord(m, today)) {
+          overdueMap.set(m.id, m);
+        }
+      }
+    };
+
+    const canHaveOverdueAssumptions =
+      (!params.category || params.category === "assumption") &&
+      (targetStatus === null || targetStatus === "active");
+
     if (queryText.length > 0) {
-      // ── 1. FTS5 BM25 keyword search ─────────────────────────────────────────
+      // ── 1. FTS5 BM25 keyword search (active memories, excluding overdue) ────
       const sanitizedQuery = queryText
         .replace(/["'*^()]/g, " ")
         .trim()
@@ -682,23 +780,39 @@ export class MindGateStore {
 
       if (sanitizedQuery.length > 0) {
         const sql = `
-          SELECT m.*
+          SELECT ${MEMORY_COLUMNS_M}
           FROM memories_fts fts
           JOIN memories m ON m.id = fts.rowid
           WHERE memories_fts MATCH ?
             AND m.workspace IN (${wsPlaceholders})
             ${params.category ? "AND m.category = ?" : ""}
             ${targetStatus ? "AND m.status = ?" : ""}
+            AND NOT ${overdueAssumptionSql("m")}
           ORDER BY bm25(memories_fts) ASC, m.updated_at DESC
           LIMIT ?
         `;
         const bindArgs: unknown[] = [sanitizedQuery, ...workspaces];
         if (params.category) bindArgs.push(params.category);
         if (targetStatus) bindArgs.push(targetStatus);
-        bindArgs.push(limit);
+        bindArgs.push(today, limit);
 
         memories = this.db.prepare(sql).all(...bindArgs) as MemoryRecord[];
         searchMatched = memories.length > 0;
+
+        if (canHaveOverdueAssumptions) {
+          const overdueFtsSql = `
+            SELECT ${MEMORY_COLUMNS_M}
+            FROM memories_fts fts
+            JOIN memories m ON m.id = fts.rowid
+            WHERE memories_fts MATCH ?
+              AND m.workspace IN (${wsPlaceholders})
+              AND ${overdueAssumptionSql("m")}
+            ORDER BY m.review_date ASC, m.id ASC
+          `;
+          collectOverdue(
+            this.db.prepare(overdueFtsSql).all(sanitizedQuery, ...workspaces, today) as MemoryRecord[]
+          );
+        }
       }
 
       // ── 2. Semantic (cosine) search if embedder produced a vector ────────────
@@ -709,72 +823,83 @@ export class MindGateStore {
           category: params.category,
           targetStatus,
           workspace,
-          limit,
+          limit: limit * 2,
+          profile: params.semanticProfile,
+          minScore: params.semanticMinScore,
         });
 
-        if (semanticResults.length > 0) {
-          usedSemantic = true;
-          // Merge: deduplicate by id, prefer semantic order but keep FTS hits first
+        const usableSemantic: MemoryRecord[] = [];
+        for (const sr of semanticResults) {
+          if (isOverdueAssumptionRecord(sr, today)) {
+            overdueMap.set(sr.id, sr);
+          } else {
+            usableSemantic.push(sr);
+          }
+        }
+
+        if (usableSemantic.length > 0 || overdueMap.size > 0) {
+          usedSemantic = usableSemantic.length > 0 || semanticResults.length > 0;
           const ftsIds = new Set(memories.map((m) => m.id));
           const merged = [...memories];
-          for (const sr of semanticResults) {
+          for (const sr of usableSemantic) {
             if (!ftsIds.has(sr.id)) merged.push(sr);
           }
           memories = merged.slice(0, limit);
-          searchMatched = true;
+          searchMatched = memories.length > 0 || overdueMap.size > 0;
         }
       }
+    } else if (canHaveOverdueAssumptions) {
+      // Unfiltered recall: surface all overdue assumptions for this workspace scope
+      // without letting them crowd out `limit` usable memories.
+      const overdueSql = `
+        SELECT ${MEMORY_COLUMNS}
+        FROM memories
+        WHERE workspace IN (${wsPlaceholders})
+          AND ${overdueAssumptionSql()}
+        ORDER BY review_date ASC, id ASC
+      `;
+      collectOverdue(this.db.prepare(overdueSql).all(...workspaces, today) as MemoryRecord[]);
     }
 
-    if (memories.length === 0) {
-      // No match — fall back to most recent memories.
+    if (memories.length === 0 && (queryText.length === 0 || overdueMap.size === 0)) {
+      // No match — load most recent usable memories (excluding overdue assumptions).
       usedFallback = queryText.length > 0;
       const sql = `
-        SELECT *
+        SELECT ${MEMORY_COLUMNS}
         FROM memories
         WHERE workspace IN (${wsPlaceholders})
           ${params.category ? "AND category = ?" : ""}
           ${targetStatus ? "AND status = ?" : ""}
+          AND NOT ${overdueAssumptionSql()}
         ORDER BY updated_at DESC, id DESC
         LIMIT ?
       `;
       const bindArgs: unknown[] = [...workspaces];
       if (params.category) bindArgs.push(params.category);
       if (targetStatus) bindArgs.push(targetStatus);
-      bindArgs.push(limit);
+      bindArgs.push(today, limit);
 
       memories = this.db.prepare(sql).all(...bindArgs) as MemoryRecord[];
     }
 
-    // ── Assumptions ledger enforcement ──────────────────────────────────────
-    // An active assumption whose review_date has passed must never be handed
-    // out as usable context. Split it into a separate, clearly-marked
-    // section; it stays there until the operator confirms or replaces it.
-    // This runs after FTS / semantic merge / fallback, so no read path can
-    // leak an expired assumption into `memories`.
-    const today = todayIso();
-    const assumptionsNeedingReview: MemoryRecord[] = [];
-    const usableMemories: MemoryRecord[] = [];
-    for (const m of memories) {
-      if (
-        m.category === "assumption" &&
-        m.status === "active" &&
-        m.review_date !== null &&
-        m.review_date <= today
-      ) {
-        assumptionsNeedingReview.push(m);
-      } else {
-        usableMemories.push(m);
-      }
-    }
-    memories = usableMemories;
+    const assumptionsNeedingReview = Array.from(overdueMap.values()).sort((a, b) =>
+      (a.review_date || "").localeCompare(b.review_date || "") || a.id - b.id
+    );
 
+    // Prefer the current workspace's latest session before falling back to 'global'
     const latestSession =
       (this.db
         .prepare(
-          `SELECT * FROM sessions WHERE workspace IN (${wsPlaceholders}) ORDER BY id DESC LIMIT 1`
+          `SELECT * FROM sessions WHERE workspace = ? ORDER BY id DESC LIMIT 1`
         )
-        .get(...workspaces) as SessionRecord | undefined) || null;
+        .get(workspace) as SessionRecord | undefined) ||
+      (includeGlobal && workspace !== "global"
+        ? ((this.db
+            .prepare(
+              `SELECT * FROM sessions WHERE workspace = 'global' ORDER BY id DESC LIMIT 1`
+            )
+            .get() as SessionRecord | undefined) || null)
+        : null);
 
     const preferences = this.getUserPreferences();
 
@@ -784,7 +909,7 @@ export class MindGateStore {
       preferences,
       search: {
         query: queryText.length > 0 ? queryText : null,
-        matched: queryText.length > 0 ? searchMatched : true,
+        matched: queryText.length > 0 ? searchMatched || overdueMap.size > 0 : true,
         fallback: usedFallback,
         semantic: usedSemantic,
       },
@@ -897,9 +1022,7 @@ export class MindGateStore {
   }
 
   public deprecateMemory(id: number, reason?: string): MemoryRecord | null {
-    const existing = this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(id) as MemoryRecord | undefined;
+    const existing = this.getMemoryById(id);
     if (!existing) return null;
 
     const contentSuffix = reason ? `\n\n[Deprecated: ${redactSecrets(reason).value}]` : "";
@@ -913,9 +1036,7 @@ export class MindGateStore {
       )
       .run(contentSuffix, id);
 
-    return this.db
-      .prepare("SELECT * FROM memories WHERE id = ?")
-      .get(id) as MemoryRecord;
+    return this.getMemoryById(id) as MemoryRecord;
   }
 
   public getSessions(params: {
@@ -1100,6 +1221,19 @@ export class MindGateStore {
       lines.push("");
     }
 
+    const assumptions = byCategory(["assumption"]);
+    if (assumptions.length > 0) {
+      lines.push("## 📌 Active Assumptions (Within Review Window)");
+      for (const m of assumptions) {
+        const meta: string[] = [];
+        if (m.owner) meta.push(`Owner: ${m.owner}`);
+        if (m.review_date) meta.push(`Review by: ${m.review_date}`);
+        const metaSuffix = meta.length > 0 ? ` *(${meta.join(" · ")})*` : "";
+        lines.push(`- **${m.title}** (#${m.id})${metaSuffix}: ${m.content}`);
+      }
+      lines.push("");
+    }
+
     if (latestSession) {
       lines.push("## 🔄 Latest Cross-Agent Session Handoff");
       lines.push(
@@ -1140,11 +1274,11 @@ export class MindGateStore {
     const memories = workspace
       ? (this.db
           .prepare(
-            "SELECT * FROM memories WHERE workspace = ? ORDER BY id ASC"
+            `SELECT ${MEMORY_COLUMNS} FROM memories WHERE workspace = ? ORDER BY id ASC`
           )
           .all(workspace) as MemoryRecord[])
       : (this.db
-          .prepare("SELECT * FROM memories ORDER BY id ASC")
+          .prepare(`SELECT ${MEMORY_COLUMNS} FROM memories ORDER BY id ASC`)
           .all() as MemoryRecord[]);
 
     const sessions = workspace

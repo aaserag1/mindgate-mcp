@@ -1,9 +1,9 @@
 /**
- * MindGate Local Web Dashboard Server (v1.3.0)
+ * MindGate Local Web Dashboard Server (v1.6.1)
  *
  * Provides a lightweight, zero-dependency, local-only HTTP dashboard for
  * visually inspecting, searching, editing, deprecating, and compacting
- * project memories and developer preferences.
+ * project memories, assumptions, and developer preferences.
  *
  * Security: Strictly binds to 127.0.0.1 (loopback interface only). Never
  * listens on external network interfaces.
@@ -12,6 +12,8 @@
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { MindGateStore, MemoryCategory, MemoryStatus } from "../db/memoryStore.js";
+import { embedder, LocalEmbedder, scheduleMemoryEmbedding } from "../embeddings/embedder.js";
+import { optionalReviewDate, ToolInputError } from "../validation.js";
 
 function parseJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -206,6 +208,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
     .cat-bugfix { background: var(--badge-bug); }
     .cat-convention { background: var(--badge-conv); }
     .cat-context { background: var(--badge-ctx); }
+    .cat-assumption { background: #b45309; }
     .status-badge { font-size: 0.7rem; padding: 2px 6px; border-radius: 8px; }
     .status-active { background: #23863633; color: #3fb950; }
     .status-superseded { background: #d2992233; color: #d29922; }
@@ -235,7 +238,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
   <header>
     <div class="logo-area">
       <h1>🧠 MindGate (بوابة العقل)</h1>
-      <span class="badge badge-status">v1.3.0 Active</span>
+      <span class="badge badge-status">v1.6.1 Active</span>
       <span class="badge" style="background:#8957e522;color:#d2a8ff;border-color:#8957e566;">Node2Shell Shield Active</span>
     </div>
     <div class="controls">
@@ -258,12 +261,13 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       <div class="workspace-bar" id="wsBar"></div>
 
       <div class="search-box">
-        <input type="text" id="searchInput" placeholder="ابحث بالكلمات المفتاحية عبر محرك FTS5 BM25...">
+        <input type="text" id="searchInput" placeholder="ابحث بالكلمات أو المعنى (FTS5 + ONNX)...">
         <div class="filter-group">
           <select id="catFilter">
             <option value="">جميع التصنيفات</option>
             <option value="architecture">معمارية (architecture)</option>
             <option value="decision">قرار (decision)</option>
+            <option value="assumption">افتراض (assumption)</option>
             <option value="bugfix">حل مشكلة (bugfix)</option>
             <option value="convention">اتفاقية كود (convention)</option>
             <option value="context">سياق (context)</option>
@@ -313,6 +317,7 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
         <select id="mCategory">
           <option value="architecture">معمارية (architecture)</option>
           <option value="decision" selected>قرار (decision)</option>
+          <option value="assumption">افتراض (assumption)</option>
           <option value="bugfix">حل مشكلة (bugfix)</option>
           <option value="convention">اتفاقية كود (convention)</option>
           <option value="context">سياق (context)</option>
@@ -415,19 +420,30 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
       const data = await res.json();
       const grid = document.getElementById('memoriesGrid');
       grid.replaceChildren();
-      if (!data.memories || data.memories.length === 0) {
+      const reviewItems = Array.isArray(data.assumptions_needing_review) ? data.assumptions_needing_review : [];
+      const activeItems = Array.isArray(data.memories) ? data.memories : [];
+      if (activeItems.length === 0 && reviewItems.length === 0) {
         grid.append(element('div', 'empty-state', 'لا توجد ذكريات تطابق هذا البحث.'));
         return;
       }
-      for (const m of data.memories) {
-        const card = element('div', 'card ' + m.status);
+      function renderMemoryCard(m, needsReview) {
+        const card = element('div', 'card ' + (m.status || 'active'));
         const header = element('div', 'card-header');
         header.append(
           element('span', 'card-title', '#' + m.id + ' ' + m.title),
-          element('span', 'cat-badge cat-' + m.category, m.category)
+          element('span', 'cat-badge cat-' + (m.category || 'decision'), m.category || 'decision')
         );
         const statusDetails = element('div');
-        statusDetails.append(element('span', 'status-badge status-' + m.status, m.status));
+        statusDetails.append(element('span', 'status-badge status-' + (m.status || 'active'), m.status || 'active'));
+        if (needsReview) {
+          statusDetails.append(element('div', 'record-note warning', '⚠️ افتراض منتهي الصلاحية ويحتاج إلى مراجعة قبل الاعتماد عليه'));
+        }
+        if (m.owner || m.review_date) {
+          const metaParts = [];
+          if (m.owner) metaParts.push('المالك: ' + m.owner);
+          if (m.review_date) metaParts.push('تاريخ المراجعة: ' + m.review_date);
+          statusDetails.append(element('div', 'record-note', metaParts.join(' • ')));
+        }
         if (m.supersedes) {
           statusDetails.append(element('div', 'record-note warning', '⚡ يستبدل القرار #' + m.supersedes));
         }
@@ -440,9 +456,15 @@ export function getDashboardHtml(nonce = randomBytes(16).toString("base64")): st
           button('action-btn btn-danger', 'حذف', () => deleteMem(m.id))
         );
         const footer = element('div', 'card-footer');
-        footer.append(element('div', '', m.workspace + ' • ' + m.created_at), actions);
+        footer.append(element('div', '', (m.workspace || '') + ' • ' + (m.created_at || '')), actions);
         card.append(header, statusDetails, element('div', 'card-body', m.content), footer);
         grid.append(card);
+      }
+      for (const m of reviewItems) {
+        renderMemoryCard(m, true);
+      }
+      for (const m of activeItems) {
+        renderMemoryCard(m, false);
       }
     }
 
@@ -672,6 +694,14 @@ export function startDashboardServer(options: {
           const query = parsedUrl.searchParams.get("q") || undefined;
           const category = (parsedUrl.searchParams.get("category") as MemoryCategory) || undefined;
           const status = (parsedUrl.searchParams.get("status") as MemoryStatus | "all") || "all";
+          let semanticVector: Float32Array | undefined;
+          if (query && query.trim().length > 0 && LocalEmbedder.isAvailable()) {
+            try {
+              semanticVector = (await embedder.embed(query.trim())) ?? undefined;
+            } catch {
+              // graceful degradation to FTS5 only
+            }
+          }
           const result = store.recallContext({
             workspace,
             query,
@@ -679,6 +709,8 @@ export function startDashboardServer(options: {
             status,
             includeGlobal: !workspace || workspace === "global",
             limit: 50,
+            semanticVector,
+            semanticProfile: semanticVector ? embedder.getProfile() : undefined,
           });
           sendJson(res, 200, result);
           return;
@@ -686,15 +718,48 @@ export function startDashboardServer(options: {
 
         if (pathname === "/api/memories" && method === "POST") {
           const body = await parseJsonBody(req);
+          const category = typeof body.category === "string" ? (body.category as MemoryCategory) : undefined;
+          const workspace = typeof body.workspace === "string" ? body.workspace : undefined;
+          const title = String(body.title || "");
+          const content = String(body.content || "");
+          const tags = Array.isArray(body.tags) ? body.tags.map(String) : undefined;
+          const sourceAgent = typeof body.source_agent === "string" ? body.source_agent : "mindgate-ui";
+
+          if (category === "assumption") {
+            let reviewDate: string | undefined;
+            try {
+              reviewDate = optionalReviewDate(body.review_date);
+            } catch (err) {
+              if (err instanceof ToolInputError) {
+                sendJson(res, 400, { error: err.message });
+                return;
+              }
+              throw err;
+            }
+            const { record, redactions } = store.recordAssumption({
+              workspace,
+              title,
+              content,
+              tags,
+              sourceAgent,
+              owner: typeof body.owner === "string" ? body.owner : undefined,
+              reviewDate,
+            });
+            scheduleMemoryEmbedding(store, record);
+            sendJson(res, 201, { status: "created", record, redactions });
+            return;
+          }
+
           const { record, redactions } = store.rememberDecision({
-            workspace: typeof body.workspace === "string" ? body.workspace : undefined,
-            category: typeof body.category === "string" ? (body.category as MemoryCategory) : undefined,
-            title: String(body.title || ""),
-            content: String(body.content || ""),
-            tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
-            sourceAgent: typeof body.source_agent === "string" ? body.source_agent : "mindgate-ui",
+            workspace,
+            category,
+            title,
+            content,
+            tags,
+            sourceAgent,
             supersedes: typeof body.supersedes === "number" ? body.supersedes : undefined,
           });
+          scheduleMemoryEmbedding(store, record);
           sendJson(res, 201, { status: "created", record, redactions });
           return;
         }

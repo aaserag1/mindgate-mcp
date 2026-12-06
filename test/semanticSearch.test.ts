@@ -1,8 +1,9 @@
 /**
- * MindGate v1.4.0 — Semantic Search Tests
+ * MindGate v1.6.1 — Semantic Search & Isolation Tests
  *
  * Tests the LocalEmbedder, cosineSimilarity, serialize/deserialize,
- * setEmbedding, hybridSearch, and recallContext with semanticVector.
+ * setEmbedding, hybridSearch threshold/profile safety, zero BLOB leaks,
+ * and recallContext with semanticVector.
  */
 
 import { describe, it, before } from "node:test";
@@ -208,5 +209,170 @@ describe("Cross-Lingual Arabic Normalization & Profiles", () => {
       simRelevant > simUnrelated,
       `Cross-lingual relevant (${simRelevant.toFixed(4)}) should be higher than unrelated (${simUnrelated.toFixed(4)})`
     );
+  });
+
+  it("MINDGATE_EMBEDDING_PROFILE=default overrides multilingual auto-detection", () => {
+    const prev = process.env.MINDGATE_EMBEDDING_PROFILE;
+    try {
+      process.env.MINDGATE_EMBEDDING_PROFILE = "default";
+      assert.equal(LocalEmbedder.getActiveProfile(), "default");
+    } finally {
+      if (prev === undefined) {
+        delete process.env.MINDGATE_EMBEDDING_PROFILE;
+      } else {
+        process.env.MINDGATE_EMBEDDING_PROFILE = prev;
+      }
+    }
+  });
+
+  it("pure cross-lingual match without shared ASCII words clears semantic threshold", async (t) => {
+    if (!LocalEmbedder.isMultilingualAvailable()) {
+      t.skip("Optional multilingual ONNX model not downloaded on this host");
+      return;
+    }
+    const multiEmbedder = new LocalEmbedder({ profile: "multilingual" });
+    const [enDoc, arQuery, arUnrelated] = await Promise.all([
+      multiEmbedder.embed("Connection pooling and query optimization for relational storage"),
+      multiEmbedder.embed("ادارة الاتصال بقواعد البيانات وتحسين الاستعلامات"),
+      multiEmbedder.embed("طريقة عمل الأكل التقليدي وتحضير وجبة العشاء"),
+    ]);
+    assert.ok(enDoc && arQuery && arUnrelated);
+    const simRel = cosineSimilarity(enDoc!, arQuery!);
+    const simUnrel = cosineSimilarity(enDoc!, arUnrelated!);
+    assert.ok(simRel > 0.30, `Expected cross-lingual score > 0.30, got ${simRel.toFixed(4)}`);
+    assert.ok(simRel > simUnrel * 2, `Expected strong margin: ${simRel.toFixed(4)} vs ${simUnrel.toFixed(4)}`);
+  });
+});
+
+describe("Semantic Safety — No BLOB Leak, Threshold Fallback & Profile Isolation", () => {
+  it("never exposes binary embedding Buffer in recall/update/review/export JSON outputs", async () => {
+    const store = new MindGateStore(tmpDb());
+    try {
+      const { record } = store.rememberDecision({
+        workspace: "leak-ws",
+        category: "architecture",
+        title: "Use PostgreSQL pool",
+        content: "Always reuse connections via pooler",
+        sourceAgent: "test",
+      });
+      const vec = await embedder.embed(`${record.title} ${record.content}`);
+      assert.ok(vec !== null);
+      store.setEmbedding(record.id, vec!, embedder.getProfile());
+
+      const recalled = store.recallContext({
+        query: "PostgreSQL",
+        workspace: "leak-ws",
+        includeGlobal: false,
+        semanticVector: vec!,
+        semanticProfile: embedder.getProfile(),
+      });
+      assert.equal("embedding" in recalled.memories[0], false);
+      assert.equal("embedding_profile" in recalled.memories[0], false);
+
+      const updated = store.updateMemory({ id: record.id, content: "Pool max 20 connections" });
+      assert.ok(updated && !("embedding" in updated.record));
+
+      const assumption = store.recordAssumption({
+        workspace: "leak-ws",
+        title: "Vendor limit is 100 rps",
+        content: "Vendor quota check",
+        owner: "ops",
+        reviewDate: "2020-01-01",
+      });
+      store.setEmbedding(assumption.record.id, vec!, embedder.getProfile());
+
+      const reviewed = store.reviewAssumptions({ workspace: "leak-ws", includeGlobal: false });
+      assert.equal("embedding" in reviewed.overdue[0], false);
+
+      const overdueRecalled = store.recallContext({ workspace: "leak-ws", includeGlobal: false });
+      assert.equal("embedding" in overdueRecalled.assumptions_needing_review[0], false);
+
+      const confirmed = store.confirmAssumption({ id: assumption.record.id, action: "confirm" });
+      assert.ok(confirmed && !("embedding" in confirmed.record));
+
+      const snapshot = store.exportSnapshot("leak-ws");
+      assert.ok(snapshot.memories.length >= 2);
+      for (const m of snapshot.memories) {
+        assert.equal("embedding" in m, false);
+        assert.equal("embedding_profile" in m, false);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rejects gibberish semantic queries below threshold and preserves fallback flags", async () => {
+    const store = new MindGateStore(tmpDb());
+    try {
+      const { record } = store.rememberDecision({
+        workspace: "thresh-ws",
+        category: "architecture",
+        title: "Use PostgreSQL",
+        content: "Relational store with connection pooling",
+        sourceAgent: "test",
+      });
+      const vec = await embedder.embed(`${record.title} ${record.content}`);
+      assert.ok(vec !== null);
+      store.setEmbedding(record.id, vec!, embedder.getProfile());
+
+      const gibberishVec = await embedder.embed("zzzzqqqxyxnotfoundtoken");
+      assert.ok(gibberishVec !== null);
+
+      const result = store.recallContext({
+        query: "zzzzqqqxyxnotfoundtoken",
+        workspace: "thresh-ws",
+        includeGlobal: false,
+        semanticVector: gibberishVec!,
+        semanticProfile: embedder.getProfile(),
+      });
+
+      assert.equal(result.search.matched, false);
+      assert.equal(result.search.fallback, true);
+      assert.equal(result.search.semantic, false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("isolates embeddings across profiles and detects records needing reindex", async () => {
+    const store = new MindGateStore(tmpDb());
+    try {
+      const defaultEmbedder = new LocalEmbedder({ profile: "default" });
+      const r1 = store.rememberDecision({
+        workspace: "profile-ws",
+        title: "Use SQLite WAL mode",
+        content: "Write-ahead logging enables concurrent readers",
+      });
+      const vec = await defaultEmbedder.embed(`${r1.record.title} ${r1.record.content}`);
+      assert.ok(vec !== null);
+      store.setEmbedding(r1.record.id, vec!, "default");
+
+      const r2 = store.rememberDecision({
+        workspace: "profile-ws",
+        title: "Pending embedding row",
+        content: "Created without embedding yet",
+      });
+
+      // Default profile sees r2 missing embedding, r1 already indexed
+      const needDefault = store.getMemoriesNeedingEmbedding({ profile: "default", workspace: "profile-ws" });
+      assert.deepEqual(needDefault.map((r) => r.id), [r2.record.id]);
+
+      // Multilingual profile sees BOTH r1 and r2 needing reindex
+      const needMulti = store.getMemoriesNeedingEmbedding({ profile: "multilingual", workspace: "profile-ws" });
+      assert.deepEqual(needMulti.map((r) => r.id), [r1.record.id, r2.record.id]);
+
+      // Searching with a multilingual query profile does NOT match a "default"-indexed row
+      const mismatchHits = store.hybridSearch({
+        queryVector: vec!,
+        workspaces: ["profile-ws"],
+        workspace: "profile-ws",
+        targetStatus: "active",
+        limit: 5,
+        profile: "multilingual",
+      });
+      assert.equal(mismatchHits.length, 0);
+    } finally {
+      store.close();
+    }
   });
 });

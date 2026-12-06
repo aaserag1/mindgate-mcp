@@ -202,3 +202,37 @@ test("dashboard renders saved HTML and workspace quotes as literal text", async 
     assert.ok(textOf(node).includes(payload), id);
   }
 });
+
+test("dashboard API /api/memories supports assumption creation and validation", async () => {
+  const badRes = await fetch(`${dashboard.url}/api/memories`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({
+      workspace: "ui-test-ws",
+      category: "assumption",
+      title: "Bad date assumption",
+      content: "Should fail validation",
+      review_date: "2026-02-30",
+    }),
+  });
+  assert.equal(badRes.status, 400);
+
+  const okRes = await fetch(`${dashboard.url}/api/memories`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: dashboard.url },
+    body: JSON.stringify({
+      workspace: "ui-test-ws",
+      category: "assumption",
+      title: "UI assumption record",
+      content: "Created directly from UI",
+      owner: "ui-team",
+      review_date: "2099-01-01",
+    }),
+  });
+  assert.equal(okRes.status, 201);
+  const created = (await okRes.json()) as { record: { category: string; owner: string; review_date: string } };
+  assert.equal(created.record.category, "assumption");
+  assert.equal(created.record.owner, "ui-team");
+  assert.equal(created.record.review_date, "2099-01-01");
+  assert.equal("embedding" in created.record, false);
+});

@@ -1,10 +1,10 @@
-# 🧠 بوابة العقل — MindGate MCP (`v1.5.0`)
+# 🧠 بوابة العقل — MindGate MCP (`v1.6.1`)
 
 [![npm version](https://img.shields.io/npm/v/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![npm downloads](https://img.shields.io/npm/dm/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Security: Node2Shell Hardened](https://img.shields.io/badge/Security-Node2Shell%20Hardened-06b6d4.svg)](./SECURITY.md)
-[![Version: 1.5.0](https://img.shields.io/badge/MCP-v1.5.0-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
+[![Version: 1.6.1](https://img.shields.io/badge/MCP-v1.6.1-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
 
 **توقف عن إعادة شرح مشروعك للذكاء الاصطناعي كل صباح.**  
 **خادم ذاكرة وسياق محلي 100%** لـ **Cursor** و**Claude Desktop** و**Antigravity** و**Windsurf** و**Codex** — مبني على `SQLite + FTS5`، مع تعتيم تلقائي للأسرار وتوليد تلقائي لملفات قواعد المشروع (`AGENTS.md` / `.cursorrules` / `CLAUDE.md`).
@@ -37,10 +37,14 @@ npx -y mindgate-mcp init
 }
 ```
 
-### 3. التثبيت بنقرة واحدة عبر Smithery (لـ Claude Desktop)
+### 3. اختياري: تفعيل البحث الدلالي ثنائي اللغة (عربي ↔ إنجليزي)
 
 ```bash
-npx -y @smithery/cli install mindgate-mcp --client claude
+# تنزيل ملف النموذج متعدد اللغات (~118 ميجابايت) محليًا عند الطلب
+npx -y mindgate-mcp download-model --multilingual
+
+# إعادة فهرسة الذكريات النشطة السابقة على البروفايل الجديد
+npx -y mindgate-mcp reindex
 ```
 
 <details>
@@ -91,7 +95,8 @@ npm run init-config
 * **🔄 توليد تلقائي لملفات قواعد المشروع:** أداة `sync_workspace_rules` تجمع قراراتك في `AGENTS.md` أو `.cursorrules` أو `CLAUDE.md` أو `.windsurfrules` أو `MINDGATE_CONTEXT.md`. الكتابة ذرّية مع نسخة احتياطية (`.bak-<timestamp>`)، والملفات المكتوبة يدويًا محمية إلا بتمرير `force: true`.
 * **🔒 تعتيم الأسرار تلقائيًا قبل الكتابة:** أنماط المفاتيح المعروفة (OpenAI، GitHub، AWS، Slack، Google، JWT، مفاتيح PEM) تُستبدل بـ `[REDACTED:<kind>]` قبل لمس القرص. يمكنك تعطيلها بـ `MINDGATE_REDACT_SECRETS=false` (غير مستحسن).
 * **🔄 دورة حياة القرارات وضغط الجلسات:** إبطال القرارات القديمة (`supersedes`) أو وسمها كمهملة (`deprecate_memory`)، وتحديثها في مكانها (`update_memory`)، وضغط سلاسل الجلسات الطويلة (`compact_memories`) لتوفير الـ Tokens.
-* **🔍 بحث دلالي هجين وثنائي اللغة عربي ↔ إنجليزي (`v1.4.0`–`v1.5.0`):** يدمج BM25 مع تضمينات ONNX محلية (`all-MiniLM-L6-v2`، ~23 ميجابايت، 384 بُعدًا) وملف `multilingual` عبر `mindgate-mcp download-model --multilingual` لاسترجاع القرارات الإنجليزية باستعلامات عربية أوفلاين بالكامل.
+* **📒 دفتر الافتراضات بمواعيد المراجعة (`Assumptions Ledger` — `v1.6.0`+):** تسجيل الافتراضات مع تحديد المالك (`owner`) وتاريخ المراجعة (`review_date` يفتَرض 30 يومًا) عبر `record_assumption`. أي افتراض تجاوز تاريخ مراجعته يُستبعد تلقائيًا من `recall_context` ويُعزل في قسم `assumptions_needing_review` حتى يؤكده المسؤول (`confirm_assumption`) أو يستبدله، كما تسرد `review_assumptions` الافتراضات المنتهية أو المستحقة خلال 7 أيام.
+* **🔍 بحث دلالي هجين وثنائي اللغة عربي ↔ إنجليزي (`v1.4.0`–`v1.6.1`):** يدمج BM25 مع تضمينات ONNX محلية (`all-MiniLM-L6-v2`، ~23 ميجابايت، 384 بُعدًا) وملف `multilingual` اختياري مع تطبيع النصوص العربية لاسترجاع القرارات الإنجليزية باستعلامات عربية أوفلاين، مع عزل متجهات كل نموذج وحد أدنى للتشابه ومنع تسريب البيانات الثنائية للـ JSON.
 * **🖥️ لوحة تحكم ويب محلية (`127.0.0.1:4242`):** واجهة بدون تبعيات خارجية (`mindgate-mcp ui`) تدعم الوضع الليلي والنهاري، والتبديل بين العربية (RTL) والإنجليزية (LTR)، والبحث الفوري، وتصدير JSON.
 * **🪝 محوّل خطاف Git:** تسجيل تلقائي لرسائل الـ Commit والملفات المعدلة عبر `mindgate-mcp git-hook install` دون تعطيل سير العمل.
 * **🛡️ حماية Node2Shell (CVE-2026-111497):** اتصال عبر `stdio` فقط (بدون منافذ شبكة)، وفحص إصدار Node/Bun، وقفل واجهة `node:zlib` Brotli قبل تحميل أي مكوّن آخر. التفاصيل في [SECURITY.md](./SECURITY.md).
@@ -108,7 +113,7 @@ mindgate-mcp ui --port 5050  # تحديد منفذ مخصص
 npm run ui                   # عند التشغيل من الكود المصدري
 ```
 
-* **إدارة بصرية للذكريات:** بحث فوري بتقنية FTS5 BM25، شارات الحالة (`نشط`، `مستبدل`، `مهمل`)، وفلترة حسب المشروع والتصنيف.
+* **إدارة بصرية للذكريات:** بحث فوري بتقنية FTS5 BM25 + ONNX، شارات الحالة (`نشط`، `مستبدل`، `مهمل`)، تنبيهات الافتراضات المنتهية، وفلترة حسب المشروع والتصنيف.
 * **دعم العربية والإنجليزية:** تبديل فوري بين العربية (RTL) والإنجليزية (LTR) مع الوضع الليلي والنهاري.
 * **الفتح التلقائي مع عملاء MCP:** أضف `--open-dashboard` (واختياريًا `--port 5050`) إلى `args` في إعدادات العميل.
 
@@ -126,19 +131,22 @@ mindgate-mcp git-hook uninstall
 
 ---
 
-## 🛠️ الأدوات (13) والموارد (2) والقوالب (1)
+## 🛠️ الأدوات (16) والموارد (2) والقوالب (1)
 
 <details>
-<summary>عرض القائمة الكاملة للأدوات الـ 13 والموارد والقوالب</summary>
+<summary>عرض القائمة الكاملة للأدوات الـ 16 والموارد والقوالب</summary>
 
-### الأدوات المتاحة (13 أداة)
+### الأدوات المتاحة (16 أداة)
 
 | الأداة (Tool) | الوظيفة الأساسية |
 | :--- | :--- |
-| `remember_decision` | حفظ ذاكرة دائمة (`architecture` / `decision` / `bugfix` / `convention` / `context`) مع تعتيم الأسرار وإمكانية تمرير `supersedes` |
+| `remember_decision` | حفظ ذاكرة دائمة (`architecture` / `decision` / `bugfix` / `convention` / `context` / `assumption`) مع تعتيم الأسرار وإمكانية تمرير `supersedes` |
 | `update_memory` | تحديث ذاكرة موجودة في مكانها عبر المعرّف مع تحديث `status` ومزامنة فهرس `FTS5` |
-| `recall_context` | بحث بتقنية `FTS5 BM25` (والبحث الدلالي عند توفره) مع التصفية بالمشروع والتصنيف والحالة؛ يرجع للأحدث تلقائيًا (`search.fallback: true`) |
+| `recall_context` | بحث بتقنية `FTS5 BM25` (والبحث الدلالي عند توفره) مع التصفية بالمشروع والتصنيف والحالة وعزل الافتراضات المنتهية؛ يرجع للأحدث تلقائيًا (`search.fallback: true`) |
 | `deprecate_memory` | وسم ذاكرة بأنها مهملة عبر المعرّف مع سبب اختياري دون حذف سجلها التاريخي |
+| `record_assumption` | تسجيل افتراض بتاريخ مراجعة (`review_date` الافتراضي 30 يومًا) ومالك (`owner`) في الدفتر |
+| `review_assumptions` | عرض الافتراضات المتجاوزة لتاريخ المراجعة (الأقدم أولًا) وعدد المستحقة خلال 7 أيام |
+| `confirm_assumption` | تأكيد الافتراض (تمديد تاريخ مراجعته) أو استبداله بسجل جديد يُلغي القديم |
 | `compact_memories` | ضغط سجل الجلسات التاريخية إلى ملخصات معالم لتقليل استهلاك الـ Tokens |
 | `log_session_summary` | حفظ ملخص تسليم الجلسة (ما تم إنجازه، الخطوات القادمة، الملفات النشطة) للوكيل التالي |
 | `get_dashboard_url` | جلب عنوان لوحة التحكم المحلية (`http://127.0.0.1:4242`) |
@@ -179,7 +187,7 @@ flowchart TB
     subgraph Server["MindGate MCP Server — محلي 100%"]
         direction TB
         BOOT["1 · security/bootstrap.ts — أول ملف يُحمّل<br/>يقفل واجهة node:zlib Brotli<br/>+ فحص إصدار Node/Bun (CVE-2026-111497)"]
-        TOOLS["2 · index.ts — معالجات MCP<br/>13 أداة · 2 موارد · قالب واحد<br/>stdio JSON-RPC فقط"]
+        TOOLS["2 · index.ts — معالجات MCP<br/>16 أداة · 2 موارد · قالب واحد<br/>stdio JSON-RPC فقط"]
         VALID["3 · validation.ts<br/>فحص الأنواع والحدود والأحجام<br/>إدخال غير صالح → isError: true"]
         REDACT["4 · security/secretRedactor.ts<br/>sk-…, AKIA…, JWT, PEM ← [REDACTED:kind]"]
         STORE["5 · db/memoryStore.ts<br/>SQLite (WAL) + FTS5 BM25<br/>triggers تحافظ على المزامنة تلقائيًا"]
@@ -212,6 +220,7 @@ flowchart TB
 | `MINDGATE_DEFAULT_WORKSPACE` | `global` | المشروع الافتراضي عند عدم تمرير `workspace`. |
 | `MINDGATE_REDACT_SECRETS` | `true` | اضبطه `false` لتعطيل تعتيم الأسرار عند الكتابة (غير مستحسن). |
 | `MINDGATE_STRICT_NODE2SHELL` | `false` | اضبطه `true` لرفض الإقلاع على إصدار Node.js غير مُصلح. |
+| `MINDGATE_EMBEDDING_PROFILE` | تلقائي | فرض استخدام البروفايل `default` أو `multilingual` في البحث الدلالي. |
 
 ---
 
@@ -242,11 +251,11 @@ flowchart TB
 
 ```bash
 npm run typecheck   # فحص الأنواع (TypeScript)
-npm test            # تشغيل 29 اختبارًا (SQLite + FTS5)
-npm run build       # بناء مجلد dist/
+npm test            # تشغيل 73 اختبارًا (SQLite + FTS5 + ONNX + الافتراضات)
+npm run build       # تنظيف وبناء مجلد dist/
 ```
 
-تنجح الاختبارات الـ 29 كاملة على Linux؛ وعلى Windows تنجح 28 وتُتخطى واحدة (لأن `chmod` في POSIX غير مدعوم).
+تنجح الاختبارات الـ 73 كاملة على Linux؛ وعلى Windows تنجح 72 وتُتخطى واحدة (لأن `chmod` في POSIX غير مدعوم).
 
 ---
 

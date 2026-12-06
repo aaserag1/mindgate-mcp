@@ -1,4 +1,4 @@
-# AGENTS.md — MindGate MCP Agent Guidelines (v1.6.0)
+# AGENTS.md — MindGate MCP Agent Guidelines (v1.6.1)
 
 This repository implements **MindGate MCP (`mindgate-mcp`)**, a local-first persistent memory and context server for AI agents over the Model Context Protocol (MCP).
 
@@ -14,6 +14,7 @@ This repository implements **MindGate MCP (`mindgate-mcp`)**, a local-first pers
    - When making a non-trivial architectural decision, fixing a subtle bug, or learning a user preference, call `remember_decision` with an appropriate `category` (`architecture`, `decision`, `bugfix`, `convention`, `context`).
    - **Decision Lifecycle & Superseding:** When a new decision overrides or replaces an older one, pass `supersedes: [<old_memory_id>]` to `remember_decision`. The older decision is automatically marked as `superseded` and will no longer pollute active context. Alternatively, call `deprecate_memory` with a reason.
   - **Assumptions Ledger:** When recording a claim about the world that can go stale (a vendor limit, a version, a business rule), use `record_assumption` with an `owner` and a `review_date` (defaults to 30 days). An assumption whose review date has passed is **excluded** from `recall_context` and appears only under `assumptions_needing_review` — never act on it silently. At session start, call `review_assumptions` to see what is overdue and what is due within 7 days, then `confirm_assumption` to extend the review date (`confirm`) or replace it with a corrected record (`replace`, which supersedes the old one).
+  - **Hybrid Semantic & Reindex (`v1.4.0`–`v1.6.1`):** `recall_context` automatically combines FTS5 BM25 with local ONNX vector search when available (and respects `search.fallback` via a minimum cosine similarity threshold). If you switch profiles via `mindgate-mcp download-model --multilingual`, run `mindgate-mcp reindex` to re-embed existing memories for that profile.
    - **Never paste secrets** (API keys, tokens, PEM blocks) into memories. Known token patterns are redacted on write (`[REDACTED:<kind>]`) as a safety net, but keep secrets out of memories entirely. `MINDGATE_REDACT_SECRETS=false` disables the safety net.
    - When an existing decision or convention evolves without replacement, call `update_memory` with its `id` so the record is updated in place without losing identity or `created_at`.
    - Before proposing a major refactor, call `recall_context` to verify whether prior constraints or decisions exist.
@@ -38,7 +39,7 @@ This repository implements **MindGate MCP (`mindgate-mcp`)**, a local-first pers
 
 - `npm run build` — emit `dist/` (required before `npm start` / `npm run init-config`).
 - `npm run typecheck` — strict TypeScript check, no emit.
-- `npm test` — `node:test` suite covering the SQLite store (real FTS5), secret redaction, rules-file writer, and the Node2Shell guard.
+- `npm test` — `node:test` suite covering the SQLite store (real FTS5), semantic embeddings, assumptions ledger, secret redaction, rules-file writer, dashboard security, and the Node2Shell guard.
 - CI runs install → typecheck → test → build on Node 22.x/24.x/26.x.
 
 ## Hard Rules for Contributors
@@ -46,4 +47,5 @@ This repository implements **MindGate MCP (`mindgate-mcp`)**, a local-first pers
 - **Never** introduce untrusted `node:zlib` Brotli decompression or any network-listening transport. MCP here is stdio-only by design.
 - **Never** weaken the input validation in `src/validation.ts` — the MCP SDK does not enforce `inputSchema` at runtime.
 - **Never** overwrite user files outside the atomic, backup-creating path in `src/rulesSync.ts`.
-- All I/O stays local-first: no telemetry, no external network calls.
+- **Never** expose raw `embedding` BLOBs in serialized MCP/Dashboard/export records (`MEMORY_COLUMNS`).
+- All MCP runtime I/O stays local-first: no telemetry, no external network calls (only explicit CLI `download-model --multilingual` fetches opt-in model files from Hugging Face).

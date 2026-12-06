@@ -275,3 +275,59 @@ test("date helpers round-trip correctly", () => {
   assert.equal(daysBetweenIso("2026-11-18", "2026-11-23"), 5);
   assert.equal(daysBetweenIso("2026-11-23", "2026-11-18"), -5);
 });
+
+test("overdue assumptions never starve active memories under small limit, and valid assumptions sync to rules", () => {
+  const ws = "starve-ws";
+  for (let i = 1; i <= 3; i++) {
+    store.recordAssumption({
+      workspace: ws,
+      title: `Overdue assumption #${i}`,
+      content: `Stale claim #${i}`,
+      owner: "ops",
+      reviewDate: addDaysIso(todayIso(), -i),
+    });
+  }
+  const activeAssump = store.recordAssumption({
+    workspace: ws,
+    title: "Valid cloud quota assumption",
+    content: "Quota is 10k req/min",
+    owner: "infra",
+    reviewDate: addDaysIso(todayIso(), 15),
+  });
+  const dec = store.rememberDecision({
+    workspace: ws,
+    title: "Primary database engine",
+    content: "Use SQLite WAL locally",
+  });
+
+  // Even with limit=2 (less than 3 overdue rows), BOTH usable memories return cleanly
+  const recalled = store.recallContext({ workspace: ws, limit: 2, includeGlobal: false });
+  assert.equal(recalled.memories.length, 2);
+  assert.ok(recalled.memories.some((m) => m.id === dec.record.id));
+  assert.ok(recalled.memories.some((m) => m.id === activeAssump.record.id));
+  assert.equal(recalled.assumptions_needing_review.length, 3);
+
+  // Rules Markdown includes the valid assumption and excludes overdue ones
+  const rules = store.generateWorkspaceRulesMarkdown({ workspace: ws, includeGlobal: false });
+  assert.ok(rules.markdown.includes("Active Assumptions"));
+  assert.ok(rules.markdown.includes("Valid cloud quota assumption"));
+  assert.ok(!rules.markdown.includes("Overdue assumption #1"));
+});
+
+test("recallContext prioritizes current workspace latestSession over newer global session", () => {
+  const ws = "session-prio-ws";
+  const wsSession = store.logSessionSummary({
+    workspace: ws,
+    sourceAgent: "antigravity",
+    summary: "Workspace specific handoff",
+  });
+  store.logSessionSummary({
+    workspace: "global",
+    sourceAgent: "antigravity",
+    summary: "Unrelated newer global handoff",
+  });
+
+  const recalled = store.recallContext({ workspace: ws, includeGlobal: true });
+  assert.equal(recalled.latestSession?.id, wsSession.record.id);
+  assert.equal(recalled.latestSession?.summary, "Workspace specific handoff");
+});

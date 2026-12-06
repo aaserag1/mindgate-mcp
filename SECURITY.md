@@ -4,9 +4,9 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.2.x   | :white_check_mark: |
-| 1.1.x   | :x: (upgrade to 1.2.x) |
-| ≤ 1.0.x | :x:                |
+| 1.6.x   | :white_check_mark: |
+| 1.5.x   | :warning: Upgrade to 1.6.x (fixes `embedding` BLOB leakage & semantic fallback threshold) |
+| ≤ 1.4.x | :x: (upgrade to 1.6.x) |
 
 ---
 
@@ -31,7 +31,7 @@ Any connected MCP client can write memories, and generated rules files embed mem
 
 - `sync_workspace_rules` never overwrites a hand-written rules file without `force: true` (sentinel-marker detection), always creates a timestamped `.bak-<timestamp>` backup, writes atomically (temp file + rename), and labels embedded entries as verbatim data, not instructions.
 - Secrets are redacted on write (see above).
-- There is no network egress and no code execution surface in MindGate itself.
+- There is no network egress or code execution surface during MCP runtime (optional multilingual ONNX weights are only downloaded when a user explicitly invokes CLI `mindgate-mcp download-model --multilingual`).
 
 Users should still review generated `AGENTS.md`/`CLAUDE.md` diffs before committing them.
 

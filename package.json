@@ -1,6 +1,6 @@
 {
   "name": "mindgate-mcp",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "MindGate (بوابة العقل) — Local-first, Node2Shell-hardened Model Context Protocol (MCP) memory & context gateway for Antigravity, OpenCode, Codex, Cursor, and Claude.",
   "author": "Ahmed Adel (aaserag1)",
   "license": "MIT",
@@ -25,6 +25,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "prebuild": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "tsc",
     "postbuild": "node -e \"require('fs').cpSync('src/embeddings/model','dist/embeddings/model',{recursive:true})\"",
     "typecheck": "tsc --noEmit",
@@ -32,6 +33,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "init-config": "node dist/index.js init",
+    "reindex": "node dist/index.js reindex",
     "ui": "node dist/index.js ui",
     "test": "tsx --test test/*.test.ts"
   },

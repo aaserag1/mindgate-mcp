@@ -1,10 +1,10 @@
-# 🧠 MindGate MCP (`v1.6.0`) — بوابة العقل
+# 🧠 MindGate MCP (`v1.6.1`) — بوابة العقل
 
 [![npm version](https://img.shields.io/npm/v/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![npm downloads](https://img.shields.io/npm/dm/mindgate-mcp.svg)](https://www.npmjs.com/package/mindgate-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Security: Node2Shell Hardened](https://img.shields.io/badge/Security-Node2Shell%20Hardened-06b6d4.svg)](./SECURITY.md)
-[![Version: 1.6.0](https://img.shields.io/badge/MCP-v1.6.0-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
+[![Version: 1.6.1](https://img.shields.io/badge/MCP-v1.6.1-8b5cf6.svg)](https://github.com/aaserag1/mindgate-mcp)
 
 **Stop re-explaining your codebase every morning.**  
 A **100% local-first persistent memory MCP server** for **Cursor**, **Claude Desktop**, **Antigravity**, **Windsurf**, and **Codex** — backed by SQLite + FTS5, automatic secret redaction, and auto-compiled `AGENTS.md` / `.cursorrules` / `CLAUDE.md` rules.
@@ -37,10 +37,14 @@ npx -y mindgate-mcp init
 }
 ```
 
-### 3. Install via Smithery (Claude Desktop)
+### 3. Optional: Enable Arabic ↔ English Cross-Lingual Semantic Search
 
 ```bash
-npx -y @smithery/cli install mindgate-mcp --client claude
+# Download the optional multilingual ONNX profile (~118 MB) locally
+npx -y mindgate-mcp download-model --multilingual
+
+# Re-embed existing active memories under the active profile
+npx -y mindgate-mcp reindex
 ```
 
 <details>
@@ -91,8 +95,8 @@ npm run init-config
 * **🔄 Auto-Compiled Workspace Rules:** `sync_workspace_rules` compiles stored decisions into `AGENTS.md`, `.cursorrules`, `CLAUDE.md`, `.windsurfrules`, or `MINDGATE_CONTEXT.md`. Writes are atomic, existing files get a `.bak-<timestamp>` backup, and hand-written files are never overwritten unless `force: true`.
 * **🔒 Secret Redaction on Write:** Well-known token patterns (OpenAI, GitHub, AWS, Slack, Google, JWT, PEM private keys) are masked with `[REDACTED:<kind>]` before touching disk. Disable with `MINDGATE_REDACT_SECRETS=false` (not recommended).
 * **🔄 Decision Lifecycle & Compaction:** Supersede outdated choices (`supersedes`), deprecate stale notes (`deprecate_memory`), update in-place (`update_memory`), and compact long session histories (`compact_memories`) to save tokens.
-* **📒 Assumptions Ledger (`v1.6.0`):** Dated, owned assumption records (`record_assumption`) with a `review_date` and an `owner`. An assumption whose review date has passed is excluded from `recall_context` and listed only under `assumptions_needing_review` until the operator confirms (`confirm_assumption`) or replaces it — so a stale assumption can never be silently reused. `review_assumptions` lists what is overdue and what is due within 7 days.
-* **🔍 Optional Hybrid Semantic & Arabic ↔ English Search (`v1.4.0`–`v1.5.0`):** Combines BM25 with offline ONNX embeddings (`all-MiniLM-L6-v2`, ~23 MB, 384-dim) and a `multilingual` profile (`mindgate-mcp download-model --multilingual`) for >0.72 cosine alignment between Arabic queries and English decisions on CPU.
+* **📒 Assumptions Ledger (`v1.6.0`+):** Dated, owned assumption records (`record_assumption`) with a `review_date` and an `owner`. An assumption whose review date has passed is excluded from `recall_context` and listed only under `assumptions_needing_review` until the operator confirms (`confirm_assumption`) or replaces it — so a stale assumption can never be silently reused. `review_assumptions` lists what is overdue and what is due within 7 days. Valid (in-window) assumptions are included in auto-compiled `AGENTS.md` rules.
+* **🔍 Hybrid Semantic & Arabic ↔ English Search (`v1.4.0`–`v1.6.1`):** Combines BM25 with offline ONNX embeddings (`all-MiniLM-L6-v2`, ~23 MB, 384-dim) and an optional `multilingual` profile (`mindgate-mcp download-model --multilingual`) with Arabic normalization for cross-lingual Arabic ↔ English retrieval on CPU. Uses profile-isolated vector storage, a minimum cosine similarity threshold (preserving clean `search.fallback` semantics), and strips raw embedding BLOBs from serialized responses.
 * **🖥️ Built-in Local Web Dashboard:** Zero-dependency UI (`mindgate-mcp ui`) bound strictly to `127.0.0.1:4242` with Dark/Light themes, Arabic RTL & English LTR switch, live search, and JSON export.
 * **🪝 Git Post-Commit Hook:** Automatically logs commit messages and active files via `mindgate-mcp git-hook install` without blocking your workflow.
 * **🛡️ Node2Shell (CVE-2026-111497) Hardened:** stdio-only transport (zero HTTP attack surface on MCP), runtime version check, and a best-effort in-process lock of `node:zlib` Brotli decompression loaded first. See [SECURITY.md](./SECURITY.md).
@@ -109,7 +113,7 @@ mindgate-mcp ui --port 5050  # Custom port
 npm run ui                   # From cloned source
 ```
 
-* **Visual Memory Manager:** Real-time FTS5 BM25 search, status badges (`active`, `superseded`, `deprecated`), workspace & category filters.
+* **Visual Memory Manager:** Real-time FTS5 BM25 + ONNX hybrid search, status badges (`active`, `superseded`, `deprecated`), assumption review indicators, and workspace & category filters.
 * **Bi-Directional UI:** One-click switch between English (LTR) and Arabic (RTL), plus Dark & Light themes.
 * **Auto-Open from MCP Clients:** Append `--open-dashboard` (and optionally `--port 5050`) to your client's `args`. Occupied ports never trigger duplicate browser launches.
 
@@ -136,7 +140,7 @@ Appends a non-blocking background hook bounded by `# --- mindgate:post-commit --
 
 | Tool Name | Description |
 | :--- | :--- |
-| `remember_decision` | Store a persistent memory (`architecture` / `decision` / `bugfix` / `convention` / `context`) with secret redaction and optional `supersedes` |
+| `remember_decision` | Store a persistent memory (`architecture` / `decision` / `bugfix` / `convention` / `context` / `assumption`) with secret redaction and optional `supersedes` |
 | `update_memory` | Update an existing memory in-place by ID (and optional `status`) while keeping FTS5 indexes in sync |
 | `recall_context` | Search memories with FTS5 BM25 (and hybrid embeddings when available), workspace/category/status filters; falls back to recent memories (`search.fallback: true`) |
 | `deprecate_memory` | Mark a memory as deprecated by ID with an optional reason without deleting history |
@@ -183,7 +187,7 @@ flowchart TB
     subgraph Server["MindGate MCP Server — 100% local"]
         direction TB
         BOOT["1 · security/bootstrap.ts — first import<br/>locks the node:zlib Brotli API<br/>+ runtime version check (CVE-2026-111497)"]
-        TOOLS["2 · index.ts — MCP handlers<br/>13 tools · 2 resources · 1 prompt<br/>stdio JSON-RPC only"]
+        TOOLS["2 · index.ts — MCP handlers<br/>16 tools · 2 resources · 1 prompt<br/>stdio JSON-RPC only"]
         VALID["3 · validation.ts<br/>type + range + size limits<br/>invalid input → isError: true"]
         REDACT["4 · security/secretRedactor.ts<br/>sk-…, AKIA…, JWT, PEM → [REDACTED:kind]"]
         STORE["5 · db/memoryStore.ts<br/>SQLite (WAL) + FTS5 BM25<br/>triggers keep the index in sync"]
@@ -216,6 +220,7 @@ flowchart TB
 | `MINDGATE_DEFAULT_WORKSPACE` | `global` | Default workspace when `workspace` is omitted. |
 | `MINDGATE_REDACT_SECRETS` | `true` | Set to `false` to disable secret redaction on write (not recommended). |
 | `MINDGATE_STRICT_NODE2SHELL` | `false` | Set to `true` to refuse startup on an unpatched Node.js runtime. |
+| `MINDGATE_EMBEDDING_PROFILE` | auto | Force `default` (`all-MiniLM-L6-v2`) or `multilingual` ONNX embedding profile. |
 
 ---
 
@@ -246,11 +251,11 @@ If `npm ci` fails with `EPERM ... better-sqlite3\prebuilds\win32-x64.node`, a ru
 
 ```bash
 npm run typecheck   # TypeScript --noEmit
-npm test            # 65 tests (real SQLite + FTS5)
-npm run build       # emit dist/
+npm test            # 73 tests (real SQLite + FTS5 + ONNX embeddings + assumptions)
+npm run build       # clean & emit dist/
 ```
 
-All 65 tests pass on Linux.
+All 73 tests pass on Linux (72 pass + 1 POSIX `chmod` skip on Windows).
 
 ---
 
